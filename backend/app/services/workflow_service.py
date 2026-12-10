@@ -455,7 +455,7 @@ def dispatch_proposal(
                 quantity_reserved=Batch.quantity_reserved - reservation.reserved_qty,
             )
         )
-        res = db.execute(stmt)
+        res = cast(CursorResult[Any], db.execute(stmt))
         if res.rowcount != 1:
             db.rollback()
             raise ReservationConflict("Failed to deduct donor stock at dispatch.")
