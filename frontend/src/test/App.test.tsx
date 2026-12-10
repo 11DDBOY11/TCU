@@ -310,7 +310,7 @@ describe('TCU Pharmacy Operations UI', () => {
     await user.click(await screen.findByRole('button', { name: /Show Raw Reason Codes/i }));
 
     await user.click(screen.getByRole('button', { name: /Proceed to Review/i }));
-    await user.click(await screen.findByRole('button', { name: /Approve transfer/i }));
+    await user.click(await screen.findByRole('button', { name: /Approve & Reserve Stock/i }));
     expect(await screen.findByText(/Proposal approved/i)).toBeInTheDocument();
   });
 });
