@@ -1,7 +1,9 @@
-from datetime import date, datetime, timedelta
 import json
+from datetime import UTC, date, datetime, timedelta
+
 import numpy as np
 from sqlalchemy.orm import Session
+
 from .models import (
     AuditEvent,
     Batch,
@@ -15,25 +17,158 @@ from .models import (
     TransferProposal,
 )
 
-
 MEDICINES_CATALOG = [
-    ("MED-X", "Amoxicillin-Clavulanate", "625mg", "Tablet", "tablet", "Medicine X (Amox-Clav 625mg)", "critical", "ambient", 2, 10, 12.5),
-    ("MED-Y", "Metformin", "500mg", "Tablet", "tablet", "Medicine Y (Metformin 500mg)", "essential", "ambient", 10, 14, 3.0),
-    ("MED-Z", "Ceftriaxone", "1g", "Injection Vial", "vial", "Medicine Z (Ceftriaxone 1g)", "critical", "ambient", 5, 14, 45.0),
+    (
+        "MED-X",
+        "Amoxicillin-Clavulanate",
+        "625mg",
+        "Tablet",
+        "tablet",
+        "Medicine X (Amox-Clav 625mg)",
+        "critical",
+        "ambient",
+        2,
+        10,
+        12.5,
+    ),
+    (
+        "MED-Y",
+        "Metformin",
+        "500mg",
+        "Tablet",
+        "tablet",
+        "Medicine Y (Metformin 500mg)",
+        "essential",
+        "ambient",
+        10,
+        14,
+        3.0,
+    ),
+    (
+        "MED-Z",
+        "Ceftriaxone",
+        "1g",
+        "Injection Vial",
+        "vial",
+        "Medicine Z (Ceftriaxone 1g)",
+        "critical",
+        "ambient",
+        5,
+        14,
+        45.0,
+    ),
     ("MED-04", "Paracetamol", "500mg", "Tablet", "tablet", "Paracetamol 500mg", "essential", "ambient", 10, 14, 1.5),
-    ("MED-05", "Oral Rehydration Salts", "20.5g", "Sachet", "sachet", "ORS WHO Formula Sachet", "critical", "ambient", 10, 14, 4.0),
+    (
+        "MED-05",
+        "Oral Rehydration Salts",
+        "20.5g",
+        "Sachet",
+        "sachet",
+        "ORS WHO Formula Sachet",
+        "critical",
+        "ambient",
+        10,
+        14,
+        4.0,
+    ),
     ("MED-06", "Azithromycin", "500mg", "Tablet", "tablet", "Azithromycin 500mg", "essential", "ambient", 3, 14, 18.0),
     ("MED-07", "Atenolol", "50mg", "Tablet", "tablet", "Atenolol 50mg", "essential", "ambient", 10, 14, 2.5),
     ("MED-08", "Omeprazole", "20mg", "Capsule", "capsule", "Omeprazole 20mg", "standard", "ambient", 10, 14, 3.2),
-    ("MED-09", "Salbutamol", "100mcg", "Inhaler", "inhaler", "Salbutamol 100mcg Inhaler", "critical", "ambient", 2, 21, 95.0),
-    ("MED-10", "Ciprofloxacin", "500mg", "Tablet", "tablet", "Ciprofloxacin 500mg", "essential", "ambient", 10, 14, 8.0),
+    (
+        "MED-09",
+        "Salbutamol",
+        "100mcg",
+        "Inhaler",
+        "inhaler",
+        "Salbutamol 100mcg Inhaler",
+        "critical",
+        "ambient",
+        2,
+        21,
+        95.0,
+    ),
+    (
+        "MED-10",
+        "Ciprofloxacin",
+        "500mg",
+        "Tablet",
+        "tablet",
+        "Ciprofloxacin 500mg",
+        "essential",
+        "ambient",
+        10,
+        14,
+        8.0,
+    ),
     ("MED-11", "Zinc Sulfate", "20mg", "Tablet", "tablet", "Zinc Sulfate 20mg", "essential", "ambient", 10, 14, 2.0),
-    ("MED-12", "Insulin Glargine", "100IU/mL", "Pen", "pen", "Insulin Glargine 100IU/mL (Cold Chain)", "critical", "cold_chain", 1, 30, 320.0),
+    (
+        "MED-12",
+        "Insulin Glargine",
+        "100IU/mL",
+        "Pen",
+        "pen",
+        "Insulin Glargine 100IU/mL (Cold Chain)",
+        "critical",
+        "cold_chain",
+        1,
+        30,
+        320.0,
+    ),
 ]
 
 
+def _seed_consumption_history(db: Session, fac_list: list[Facility], meds: list[Medicine], today: date) -> None:
+    """Generate 180 days of deterministic synthetic daily dispensing and stockout records."""
+    rng = np.random.default_rng(42)
+    start_date = today - timedelta(days=180)
+    consumption_rows: list[DailyConsumption] = []
+
+    for fac in fac_list:
+        for med in meds:
+            if med.sku_code == "MED-X" and fac.code == "FAC-A":
+                base_rate = 1.8
+            elif med.sku_code == "MED-X" and fac.code == "FAC-B":
+                base_rate = 1.2
+            else:
+                base_rate = float(rng.integers(2, 8))
+
+            on_hand = int(base_rate * 25)
+            for day_idx in range(1, 181):
+                rec_date = start_date + timedelta(days=day_idx)
+                weekday_factor = 1.15 if (day_idx % 7) in (0, 1, 2) else 0.85
+                actual = float(max(0, rng.poisson(base_rate * weekday_factor)))
+                if day_idx % 14 == 0:
+                    on_hand += int(base_rate * 15)
+
+                missing = bool(rng.random() < 0.03)
+                if on_hand <= 0:
+                    stockout = True
+                    dispensed: float | None = 0.0 if not missing else None
+                else:
+                    dispensed_val = min(float(on_hand), actual)
+                    on_hand -= int(dispensed_val)
+                    stockout = dispensed_val < actual
+                    dispensed = None if missing else dispensed_val
+
+                consumption_rows.append(
+                    DailyConsumption(
+                        facility_id=fac.id,
+                        medicine_id=med.id,
+                        day_index=day_idx,
+                        record_date=rec_date,
+                        observed_dispensing=dispensed,
+                        actual_demand=actual,
+                        stockout_flag=stockout,
+                        missing_report=missing,
+                        on_hand_eod=on_hand,
+                    )
+                )
+    db.bulk_save_objects(consumption_rows)
+    db.flush()
+
+
 def seed_database(db: Session, reset: bool = False) -> str:
-    """Seed 3 facilities, 12 medicine SKUs, 180 days of synthetic data, and initial batches/routes."""
+    """Seed 3 facilities, 12 medicine SKUs, 180 days of synthetic data, and initial batches."""
     if not reset and db.query(Facility).count() > 0:
         return "already_seeded"
 
@@ -53,11 +188,10 @@ def seed_database(db: Session, reset: bool = False) -> str:
             db.query(tbl).delete()
         db.commit()
 
-    now = datetime.utcnow()
+    now = datetime.now(UTC)
     today = date.today()
     snapshot_id = f"SNAP-{now.strftime('%Y%m%d-%H%M%S')}"
 
-    # 1. Facilities
     fac_a = Facility(
         code="FAC-A",
         name="Facility A (District General)",
@@ -91,10 +225,8 @@ def seed_database(db: Session, reset: bool = False) -> str:
     db.add_all([fac_a, fac_b, fac_c])
     db.flush()
 
-    # 2. Medicines
-    meds = []
-    for row in MEDICINES_CATALOG:
-        m = Medicine(
+    meds = [
+        Medicine(
             sku_code=row[0],
             medicine_identity=row[1],
             strength=row[2],
@@ -107,93 +239,214 @@ def seed_database(db: Session, reset: bool = False) -> str:
             min_shelf_life_days=row[9],
             unit_cost=row[10],
         )
-        meds.append(m)
+        for row in MEDICINES_CATALOG
+    ]
     db.add_all(meds)
     db.flush()
 
-    # 3. Routes (all pairs)
     routes = [
-        Route(from_facility_id=fac_b.id, to_facility_id=fac_a.id, transit_days=1, transfer_cost_per_pack=12.0, is_active=True, reliability_score=0.96),
-        Route(from_facility_id=fac_c.id, to_facility_id=fac_a.id, transit_days=1, transfer_cost_per_pack=14.0, is_active=True, reliability_score=0.92),
-        Route(from_facility_id=fac_a.id, to_facility_id=fac_b.id, transit_days=1, transfer_cost_per_pack=12.0, is_active=True, reliability_score=0.96),
-        Route(from_facility_id=fac_c.id, to_facility_id=fac_b.id, transit_days=2, transfer_cost_per_pack=16.0, is_active=True, reliability_score=0.90),
-        Route(from_facility_id=fac_a.id, to_facility_id=fac_c.id, transit_days=1, transfer_cost_per_pack=14.0, is_active=True, reliability_score=0.92),
-        Route(from_facility_id=fac_b.id, to_facility_id=fac_c.id, transit_days=2, transfer_cost_per_pack=16.0, is_active=True, reliability_score=0.90),
+        Route(
+            from_facility_id=fac_b.id,
+            to_facility_id=fac_a.id,
+            transit_days=1,
+            transfer_cost_per_pack=12.0,
+            is_active=True,
+            reliability_score=0.96,
+        ),
+        Route(
+            from_facility_id=fac_c.id,
+            to_facility_id=fac_a.id,
+            transit_days=1,
+            transfer_cost_per_pack=14.0,
+            is_active=True,
+            reliability_score=0.92,
+        ),
+        Route(
+            from_facility_id=fac_a.id,
+            to_facility_id=fac_b.id,
+            transit_days=1,
+            transfer_cost_per_pack=12.0,
+            is_active=True,
+            reliability_score=0.96,
+        ),
+        Route(
+            from_facility_id=fac_c.id,
+            to_facility_id=fac_b.id,
+            transit_days=2,
+            transfer_cost_per_pack=16.0,
+            is_active=True,
+            reliability_score=0.90,
+        ),
+        Route(
+            from_facility_id=fac_a.id,
+            to_facility_id=fac_c.id,
+            transit_days=1,
+            transfer_cost_per_pack=14.0,
+            is_active=True,
+            reliability_score=0.92,
+        ),
+        Route(
+            from_facility_id=fac_b.id,
+            to_facility_id=fac_c.id,
+            transit_days=2,
+            transfer_cost_per_pack=16.0,
+            is_active=True,
+            reliability_score=0.90,
+        ),
     ]
     db.add_all(routes)
     db.flush()
 
-    # 4. 180 Days of Synthetic Daily Consumption (deterministic RNG)
-    rng = np.random.default_rng(42)
-    start_date = today - timedelta(days=180)
     fac_list = [fac_a, fac_b, fac_c]
-    consumption_rows = []
+    _seed_consumption_history(db, fac_list, meds, today)
 
-    for f_idx, fac in enumerate(fac_list):
-        for m_idx, med in enumerate(meds):
-            base_rate = 1.8 if med.sku_code == "MED-X" and fac.code == "FAC-A" else (
-                1.2 if med.sku_code == "MED-X" and fac.code == "FAC-B" else float(rng.integers(2, 8))
-            )
-            on_hand = int(base_rate * 25)
-            for day_idx in range(1, 181):
-                rec_date = start_date + timedelta(days=day_idx)
-                weekday_factor = 1.15 if (day_idx % 7) in (0, 1, 2) else 0.85
-                actual = float(max(0, rng.poisson(base_rate * weekday_factor)))
-                # Periodic replenishment in history
-                if day_idx % 14 == 0:
-                    on_hand += int(base_rate * 15)
-
-                missing = bool(rng.random() < 0.03)
-                if on_hand <= 0:
-                    stockout = True
-                    dispensed = 0.0 if not missing else None
-                else:
-                    dispensed_val = min(float(on_hand), actual)
-                    on_hand -= int(dispensed_val)
-                    stockout = dispensed_val < actual
-                    dispensed = None if missing else dispensed_val
-
-                consumption_rows.append(
-                    DailyConsumption(
-                        facility_id=fac.id,
-                        medicine_id=med.id,
-                        day_index=day_idx,
-                        record_date=rec_date,
-                        observed_dispensing=dispensed,
-                        actual_demand=actual,
-                        stockout_flag=stockout,
-                        missing_report=missing,
-                        on_hand_eod=on_hand,
-                    )
-                )
-    db.bulk_save_objects(consumption_rows)
-    db.flush()
-
-    # 5. Batches & Confirmed Purchase Orders
-    med_x = meds[0]
-    med_y = meds[1]
-    med_z = meds[2]
-
+    med_x, med_y, med_z = meds[0], meds[1], meds[2]
     batches = [
-        # Medicine X — Worked Scenario
-        Batch(batch_code="A-01", facility_id=fac_a.id, medicine_id=med_x.id, quantity_on_hand=5, quantity_reserved=0, expiry_day=60, expiry_date=today + timedelta(days=60), status="active", storage_type="ambient", received_date=today - timedelta(days=10), snapshot_timestamp=now),
-        Batch(batch_code="B-15", facility_id=fac_b.id, medicine_id=med_x.id, quantity_on_hand=14, quantity_reserved=0, expiry_day=10, expiry_date=today + timedelta(days=10), status="active", storage_type="ambient", received_date=today - timedelta(days=80), snapshot_timestamp=now),
-        Batch(batch_code="B-17", facility_id=fac_b.id, medicine_id=med_x.id, quantity_on_hand=20, quantity_reserved=0, expiry_day=12, expiry_date=today + timedelta(days=12), status="active", storage_type="ambient", received_date=today - timedelta(days=75), snapshot_timestamp=now),
-        Batch(batch_code="B-22", facility_id=fac_b.id, medicine_id=med_x.id, quantity_on_hand=66, quantity_reserved=0, expiry_day=90, expiry_date=today + timedelta(days=90), status="active", storage_type="ambient", received_date=today - timedelta(days=5), snapshot_timestamp=now),
-        Batch(batch_code="C-09", facility_id=fac_c.id, medicine_id=med_x.id, quantity_on_hand=20, quantity_reserved=0, expiry_day=45, expiry_date=today + timedelta(days=45), status="active", storage_type="ambient", received_date=today - timedelta(days=20), snapshot_timestamp=now),
-
-        # Medicine Y (80 at A, 10 at B, 15 at C)
-        Batch(batch_code="YA-01", facility_id=fac_a.id, medicine_id=med_y.id, quantity_on_hand=80, quantity_reserved=0, expiry_day=25, expiry_date=today + timedelta(days=25), status="active", storage_type="ambient", received_date=today - timedelta(days=30), snapshot_timestamp=now),
-        Batch(batch_code="YB-01", facility_id=fac_b.id, medicine_id=med_y.id, quantity_on_hand=10, quantity_reserved=0, expiry_day=50, expiry_date=today + timedelta(days=50), status="active", storage_type="ambient", received_date=today - timedelta(days=15), snapshot_timestamp=now),
-        Batch(batch_code="YC-01", facility_id=fac_c.id, medicine_id=med_y.id, quantity_on_hand=15, quantity_reserved=0, expiry_day=40, expiry_date=today + timedelta(days=40), status="active", storage_type="ambient", received_date=today - timedelta(days=15), snapshot_timestamp=now),
-
-        # Medicine Z (20 at A, 15 at B, 120 at C)
-        Batch(batch_code="ZA-01", facility_id=fac_a.id, medicine_id=med_z.id, quantity_on_hand=20, quantity_reserved=0, expiry_day=55, expiry_date=today + timedelta(days=55), status="active", storage_type="ambient", received_date=today - timedelta(days=20), snapshot_timestamp=now),
-        Batch(batch_code="ZB-01", facility_id=fac_b.id, medicine_id=med_z.id, quantity_on_hand=15, quantity_reserved=0, expiry_day=45, expiry_date=today + timedelta(days=45), status="active", storage_type="ambient", received_date=today - timedelta(days=10), snapshot_timestamp=now),
-        Batch(batch_code="ZC-01", facility_id=fac_c.id, medicine_id=med_z.id, quantity_on_hand=120, quantity_reserved=0, expiry_day=18, expiry_date=today + timedelta(days=18), status="active", storage_type="ambient", received_date=today - timedelta(days=60), snapshot_timestamp=now),
+        Batch(
+            batch_code="A-01",
+            facility_id=fac_a.id,
+            medicine_id=med_x.id,
+            quantity_on_hand=5,
+            quantity_reserved=0,
+            expiry_day=60,
+            expiry_date=today + timedelta(days=60),
+            status="active",
+            storage_type="ambient",
+            received_date=today - timedelta(days=10),
+            snapshot_timestamp=now,
+        ),
+        Batch(
+            batch_code="B-15",
+            facility_id=fac_b.id,
+            medicine_id=med_x.id,
+            quantity_on_hand=14,
+            quantity_reserved=0,
+            expiry_day=10,
+            expiry_date=today + timedelta(days=10),
+            status="active",
+            storage_type="ambient",
+            received_date=today - timedelta(days=80),
+            snapshot_timestamp=now,
+        ),
+        Batch(
+            batch_code="B-17",
+            facility_id=fac_b.id,
+            medicine_id=med_x.id,
+            quantity_on_hand=20,
+            quantity_reserved=0,
+            expiry_day=12,
+            expiry_date=today + timedelta(days=12),
+            status="active",
+            storage_type="ambient",
+            received_date=today - timedelta(days=75),
+            snapshot_timestamp=now,
+        ),
+        Batch(
+            batch_code="B-22",
+            facility_id=fac_b.id,
+            medicine_id=med_x.id,
+            quantity_on_hand=66,
+            quantity_reserved=0,
+            expiry_day=90,
+            expiry_date=today + timedelta(days=90),
+            status="active",
+            storage_type="ambient",
+            received_date=today - timedelta(days=5),
+            snapshot_timestamp=now,
+        ),
+        Batch(
+            batch_code="C-09",
+            facility_id=fac_c.id,
+            medicine_id=med_x.id,
+            quantity_on_hand=20,
+            quantity_reserved=0,
+            expiry_day=45,
+            expiry_date=today + timedelta(days=45),
+            status="active",
+            storage_type="ambient",
+            received_date=today - timedelta(days=20),
+            snapshot_timestamp=now,
+        ),
+        Batch(
+            batch_code="YA-01",
+            facility_id=fac_a.id,
+            medicine_id=med_y.id,
+            quantity_on_hand=80,
+            quantity_reserved=0,
+            expiry_day=25,
+            expiry_date=today + timedelta(days=25),
+            status="active",
+            storage_type="ambient",
+            received_date=today - timedelta(days=30),
+            snapshot_timestamp=now,
+        ),
+        Batch(
+            batch_code="YB-01",
+            facility_id=fac_b.id,
+            medicine_id=med_y.id,
+            quantity_on_hand=10,
+            quantity_reserved=0,
+            expiry_day=50,
+            expiry_date=today + timedelta(days=50),
+            status="active",
+            storage_type="ambient",
+            received_date=today - timedelta(days=15),
+            snapshot_timestamp=now,
+        ),
+        Batch(
+            batch_code="YC-01",
+            facility_id=fac_c.id,
+            medicine_id=med_y.id,
+            quantity_on_hand=15,
+            quantity_reserved=0,
+            expiry_day=40,
+            expiry_date=today + timedelta(days=40),
+            status="active",
+            storage_type="ambient",
+            received_date=today - timedelta(days=15),
+            snapshot_timestamp=now,
+        ),
+        Batch(
+            batch_code="ZA-01",
+            facility_id=fac_a.id,
+            medicine_id=med_z.id,
+            quantity_on_hand=20,
+            quantity_reserved=0,
+            expiry_day=55,
+            expiry_date=today + timedelta(days=55),
+            status="active",
+            storage_type="ambient",
+            received_date=today - timedelta(days=20),
+            snapshot_timestamp=now,
+        ),
+        Batch(
+            batch_code="ZB-01",
+            facility_id=fac_b.id,
+            medicine_id=med_z.id,
+            quantity_on_hand=15,
+            quantity_reserved=0,
+            expiry_day=45,
+            expiry_date=today + timedelta(days=45),
+            status="active",
+            storage_type="ambient",
+            received_date=today - timedelta(days=10),
+            snapshot_timestamp=now,
+        ),
+        Batch(
+            batch_code="ZC-01",
+            facility_id=fac_c.id,
+            medicine_id=med_z.id,
+            quantity_on_hand=120,
+            quantity_reserved=0,
+            expiry_day=18,
+            expiry_date=today + timedelta(days=18),
+            status="active",
+            storage_type="ambient",
+            received_date=today - timedelta(days=60),
+            snapshot_timestamp=now,
+        ),
     ]
 
-    # Add healthy baseline batches for remaining 9 medicines
     for med in meds[3:]:
         for fac in fac_list:
             qty = 45 if fac.code != "FAC-B" else 75
@@ -216,20 +469,19 @@ def seed_database(db: Session, reset: bool = False) -> str:
     db.add_all(batches)
     db.flush()
 
-    # Confirmed PO for Medicine X at Facility A arriving on Day 7
-    po_x_a = PurchaseOrder(
-        po_number="PO-2026-X101",
-        facility_id=fac_a.id,
-        medicine_id=med_x.id,
-        quantity=40,
-        order_day=-2,
-        expected_arrival_day=7,
-        status="confirmed",
-        is_emergency=False,
-        unit_cost=med_x.unit_cost,
+    db.add(
+        PurchaseOrder(
+            po_number="PO-2026-X101",
+            facility_id=fac_a.id,
+            medicine_id=med_x.id,
+            quantity=40,
+            order_day=-2,
+            expected_arrival_day=7,
+            status="confirmed",
+            is_emergency=False,
+            unit_cost=med_x.unit_cost,
+        )
     )
-    db.add(po_x_a)
-
     db.add(
         AuditEvent(
             entity_type="system",

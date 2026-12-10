@@ -1,20 +1,22 @@
-from dataclasses import dataclass, field
-from typing import Dict, List, Optional
 import copy
+from dataclasses import dataclass, field
 
 
 @dataclass
 class SimBatch:
-    batch_id: Optional[int]
+    """In-memory batch state used during day-by-day FEFO simulation."""
+
+    batch_id: int | None
     batch_code: str
     quantity: int
     reserved: int
     expiry_day: int
-    status: str = "active"  # active, quarantined, recalled, damaged, expired
+    status: str = "active"
     storage_type: str = "ambient"
 
     @property
     def usable_qty(self) -> int:
+        """Return unreserved, active quantity available to dispense or transfer."""
         if self.status != "active":
             return 0
         return max(0, self.quantity - self.reserved)
@@ -22,6 +24,8 @@ class SimBatch:
 
 @dataclass
 class SimReceipt:
+    """Confirmed inbound receipt arriving at the start of `arrival_day`."""
+
     arrival_day: int
     quantity: int
     expiry_day: int = 90
@@ -30,6 +34,8 @@ class SimReceipt:
 
 @dataclass
 class DayProjection:
+    """Daily inventory ledger snapshot produced by the FEFO simulator."""
+
     day: int
     opening_stock: int
     receipts: int
@@ -42,7 +48,9 @@ class DayProjection:
 
 @dataclass
 class ExpiringBatchRisk:
-    batch_id: Optional[int]
+    """Batch projected to expire with unused stock during the simulation window."""
+
+    batch_id: int | None
     batch_code: str
     expiry_day: int
     projected_unused_units: int
@@ -50,104 +58,136 @@ class ExpiringBatchRisk:
 
 @dataclass
 class SimulationResult:
-    timeline: List[DayProjection]
-    first_shortage_day: Optional[int]
+    """Aggregated outcome of a multi-day FEFO inventory simulation."""
+
+    timeline: list[DayProjection]
+    first_shortage_day: int | None
     total_unmet_units: int
     gap_before_next_receipt: int
     min_projected_stock: int
     total_expired_units: int
-    expiring_batches: List[ExpiringBatchRisk] = field(default_factory=list)
+    expiring_batches: list[ExpiringBatchRisk] = field(default_factory=list)
+
+
+@dataclass
+class PolicyReplayResult:
+    """Comparative policy metrics across identical demand and disruption scenarios."""
+
+    policy_name: str
+    label: str
+    unmet_units: int
+    stockout_days_total: int
+    stockout_days_critical: int
+    expired_units: int
+    emergency_orders: int
+    transfer_count: int
+    transfer_cost: float
+    donor_reserve_breaches: int
+    stress_donor_shortages: int
+    is_simulated: bool = True
+
+
+def _apply_receipts(sim_batches: list[SimBatch], day_receipts: list[SimReceipt]) -> int:
+    """Add confirmed receipts arriving on `day` before expiry and dispensing."""
+    total_added = 0
+    for rec in day_receipts:
+        if rec.quantity > 0:
+            sim_batches.append(
+                SimBatch(
+                    batch_id=None,
+                    batch_code=rec.batch_code,
+                    quantity=rec.quantity,
+                    reserved=0,
+                    expiry_day=rec.expiry_day,
+                    status="active",
+                )
+            )
+            total_added += rec.quantity
+    return total_added
+
+
+def _expire_batches(sim_batches: list[SimBatch], day: int, risks: list[ExpiringBatchRisk]) -> int:
+    """Expire batches whose `expiry_day <= day` before dispensing."""
+    day_expired = 0
+    for batch in sim_batches:
+        if batch.status == "active" and batch.expiry_day <= day:
+            unused = batch.usable_qty
+            if unused > 0:
+                day_expired += unused
+                risks.append(
+                    ExpiringBatchRisk(
+                        batch_id=batch.batch_id,
+                        batch_code=batch.batch_code,
+                        expiry_day=batch.expiry_day,
+                        projected_unused_units=unused,
+                    )
+                )
+            batch.quantity = batch.reserved
+            batch.status = "expired"
+    return day_expired
+
+
+def _dispense_fefo(sim_batches: list[SimBatch], demand: float) -> float:
+    """Consume demand in First-Expiry-First-Out order to minimize expiry waste."""
+    remaining = demand
+    dispensed = 0.0
+    active_sorted = sorted(
+        (b for b in sim_batches if b.usable_qty > 0),
+        key=lambda x: (x.expiry_day, x.batch_code),
+    )
+    for batch in active_sorted:
+        if remaining <= 0:
+            break
+        take = min(batch.usable_qty, int(round(remaining)))
+        batch.quantity -= take
+        dispensed += take
+        remaining -= take
+    return dispensed
 
 
 def simulate_facility_medicine(
-    batches: List[SimBatch],
-    daily_demand: List[float],
-    receipts: List[SimReceipt],
-    horizon_days: Optional[int] = None,
-    next_po_day: Optional[int] = None,
+    batches: list[SimBatch],
+    daily_demand: list[float],
+    receipts: list[SimReceipt],
+    horizon_days: int | None = None,
+    next_po_day: int | None = None,
 ) -> SimulationResult:
-    """
-    Simulate batch-level inventory day by day using FEFO order.
+    """Simulate batch-level inventory day by day using FEFO order.
+
     Documented daily event order (1-indexed days 1..N):
-      1. Confirmed Receipts (arriving on day d)
-      2. Expiry (batches with expiry_day <= d expire before dispensing)
-      3. Reservations (already excluded from usable_qty)
-      4. Dispensing (FEFO: earliest expiry_day first)
+      1. Confirmed Receipts
+      2. Expiry (batches with expiry_day <= day expire unused)
+      3. Reservations (excluded via usable_qty)
+      4. Dispensing (earliest expiry_day first)
     """
     n_days = horizon_days if horizon_days is not None else len(daily_demand)
     sim_batches = [copy.deepcopy(b) for b in batches]
-    receipts_by_day: Dict[int, List[SimReceipt]] = {}
-    for r in receipts:
-        receipts_by_day.setdefault(r.arrival_day, []).append(r)
+    receipts_by_day: dict[int, list[SimReceipt]] = {}
+    for rec in receipts:
+        receipts_by_day.setdefault(rec.arrival_day, []).append(rec)
 
-    timeline: List[DayProjection] = []
-    first_shortage_day: Optional[int] = None
+    timeline: list[DayProjection] = []
+    first_shortage_day: int | None = None
     total_unmet = 0.0
     gap_before_po = 0.0
     total_expired = 0
-    expiring_risks: List[ExpiringBatchRisk] = []
-
+    expiring_risks: list[ExpiringBatchRisk] = []
     min_stock = sum(b.usable_qty for b in sim_batches)
 
     for day in range(1, n_days + 1):
         opening = sum(b.usable_qty for b in sim_batches)
+        day_receipts = _apply_receipts(sim_batches, receipts_by_day.get(day, []))
+        day_expired = _expire_batches(sim_batches, day, expiring_risks)
+        total_expired += day_expired
 
-        # 1. Confirmed Receipts
-        day_receipts = 0
-        for rec in receipts_by_day.get(day, []):
-            if rec.quantity > 0:
-                sim_batches.append(
-                    SimBatch(
-                        batch_id=None,
-                        batch_code=rec.batch_code,
-                        quantity=rec.quantity,
-                        reserved=0,
-                        expiry_day=rec.expiry_day,
-                        status="active",
-                    )
-                )
-                day_receipts += rec.quantity
-
-        # 2. Expiry (batches whose expiry_day <= day expire unused)
-        day_expired = 0
-        for b in sim_batches:
-            if b.status == "active" and b.expiry_day <= day:
-                unused = b.usable_qty
-                if unused > 0:
-                    day_expired += unused
-                    total_expired += unused
-                    expiring_risks.append(
-                        ExpiringBatchRisk(
-                            batch_id=b.batch_id,
-                            batch_code=b.batch_code,
-                            expiry_day=b.expiry_day,
-                            projected_unused_units=unused,
-                        )
-                    )
-                b.quantity = b.reserved
-                b.status = "expired"
-
-        # 3 & 4. Reservations respected via usable_qty; Dispensing in FEFO order
-        demand = float(daily_demand[day - 1]) if day - 1 < len(daily_demand) else float(daily_demand[-1] if daily_demand else 0.0)
-        remaining_to_dispense = demand
-        dispensed = 0.0
-
-        active_sorted = sorted(
-            [b for b in sim_batches if b.usable_qty > 0],
-            key=lambda x: (x.expiry_day, x.batch_code),
+        demand = (
+            float(daily_demand[day - 1])
+            if day - 1 < len(daily_demand)
+            else float(daily_demand[-1] if daily_demand else 0.0)
         )
-        for b in active_sorted:
-            if remaining_to_dispense <= 0:
-                break
-            take = min(float(b.usable_qty), remaining_to_dispense)
-            int_take = int(round(take))
-            if int_take > b.usable_qty:
-                int_take = b.usable_qty
-            b.quantity -= int_take
-            dispensed += int_take
-            remaining_to_dispense -= int_take
-
+        dispensed = _dispense_fefo(sim_batches, demand)
         unmet = max(0.0, demand - dispensed)
+
         if unmet > 0:
             if first_shortage_day is None:
                 first_shortage_day = day
@@ -156,9 +196,7 @@ def simulate_facility_medicine(
                 gap_before_po += unmet
 
         ending = sum(b.usable_qty for b in sim_batches)
-        if ending < min_stock:
-            min_stock = ending
-
+        min_stock = min(min_stock, ending)
         timeline.append(
             DayProjection(
                 day=day,
@@ -183,42 +221,110 @@ def simulate_facility_medicine(
     )
 
 
-@dataclass
-class PolicyReplayResult:
-    policy_name: str
-    label: str
-    unmet_units: int
-    stockout_days_total: int
-    stockout_days_critical: int
-    expired_units: int
-    emergency_orders: int
-    transfer_count: int
-    transfer_cost: float
-    donor_reserve_breaches: int
-    stress_donor_shortages: int
-    is_simulated: bool = True
+def _replay_single_item(
+    policy_key: str,
+    item: dict,
+    horizon_days: int,
+    stress_mult: float,
+    supplier_delay: int,
+) -> tuple[SimulationResult, int, int, float, int, int]:
+    """Replay one SKU under a given policy and return metrics."""
+    base_demand = [d * stress_mult for d in item["daily_demand"][:horizon_days]]
+    base_receipts = [
+        SimReceipt(
+            arrival_day=r.arrival_day + supplier_delay,
+            quantity=r.quantity,
+            expiry_day=r.expiry_day,
+            batch_code=r.batch_code,
+        )
+        for r in item.get("receipts", [])
+    ]
+    batches = copy.deepcopy(item["batches"])
+    lead_time = int(item.get("lead_time", 7)) + supplier_delay
+    reserve = int(item.get("reserve_units", 10))
+    pack_size = int(item.get("pack_size", 2))
+
+    emergency_orders = 0
+    transfer_count = 0
+    transfer_cost = 0.0
+    expiry_offset = 0
+    stress_shortages = 0
+
+    if policy_key == "reactive_procurement":
+        sim_pre = simulate_facility_medicine(batches, base_demand, base_receipts, horizon_days)
+        if sim_pre.first_shortage_day is not None:
+            emergency_orders += 1
+            order_day = sim_pre.first_shortage_day
+            base_receipts.append(
+                SimReceipt(
+                    arrival_day=order_day + lead_time,
+                    quantity=max(pack_size, sim_pre.total_unmet_units + reserve),
+                    expiry_day=order_day + lead_time + 90,
+                    batch_code="PO-EMERG",
+                )
+            )
+    elif policy_key == "predictive_procurement_only":
+        sim_pre = simulate_facility_medicine(batches, base_demand, base_receipts, horizon_days)
+        if sim_pre.first_shortage_day is not None:
+            if sim_pre.first_shortage_day <= lead_time:
+                emergency_orders += 1
+            base_receipts.append(
+                SimReceipt(
+                    arrival_day=1 + lead_time,
+                    quantity=max(pack_size, sim_pre.total_unmet_units + reserve),
+                    expiry_day=1 + lead_time + 90,
+                    batch_code="PO-PRED",
+                )
+            )
+    else:
+        qty = int(item.get("safe_transfer_qty", 0))
+        if qty > 0:
+            transfer_count += 1
+            transfer_cost += float(item.get("safe_transfer_cost", 15.0))
+            expiry_offset = int(item.get("safe_transfer_expiry_saved", 0))
+            base_receipts.append(
+                SimReceipt(
+                    arrival_day=int(item.get("safe_transfer_eta", 1)),
+                    quantity=qty,
+                    expiry_day=int(item.get("safe_transfer_expiry", 30)),
+                    batch_code="XFER-IN",
+                )
+            )
+            if stress_mult > 1.2:
+                donor_reserve = int(item.get("donor_reserve", 60))
+                donor_min = int(item.get("donor_base_min", 84)) - qty - int((stress_mult - 1.0) * 30)
+                if donor_min < donor_reserve:
+                    stress_shortages += 1
+
+        sim_pre = simulate_facility_medicine(batches, base_demand, base_receipts, horizon_days)
+        if sim_pre.first_shortage_day is not None:
+            emergency_orders += 1
+            base_receipts.append(
+                SimReceipt(
+                    arrival_day=1 + lead_time,
+                    quantity=max(pack_size, sim_pre.total_unmet_units + reserve),
+                    expiry_day=1 + lead_time + 90,
+                    batch_code="PO-FALLBACK",
+                )
+            )
+
+    sim = simulate_facility_medicine(batches, base_demand, base_receipts, horizon_days)
+    return sim, emergency_orders, transfer_count, transfer_cost, expiry_offset, stress_shortages
 
 
 def run_policy_replay(
-    scenario_items: List[dict],
+    scenario_items: list[dict],
     horizon_days: int = 30,
     stress_demand_multiplier: float = 1.0,
     supplier_delay_days: int = 0,
-) -> List[PolicyReplayResult]:
-    """
-    Replay 3 policies against identical underlying demand, opening stock, and disruptions:
-      1. reactive_procurement: Reactive procurement without predictive recommendations
-      2. predictive_procurement_only: Predictive procurement without redistribution
-      3. predictive_plus_redistribution: Predictive procurement + constrained redistribution
-    Zero breaches of hard transfer rules are enforced in policy 3.
-    """
+) -> list[PolicyReplayResult]:
+    """Replay 3 policies against identical demand, opening stock, and disruptions."""
     policies = [
         ("reactive_procurement", "1. Reactive Procurement (No Prediction)"),
         ("predictive_procurement_only", "2. Predictive Procurement Only"),
         ("predictive_plus_redistribution", "3. Predictive + Constrained Redistribution"),
     ]
-    results: List[PolicyReplayResult] = []
-
+    results: list[PolicyReplayResult] = []
     for policy_key, label in policies:
         unmet_units = 0
         stockout_days_total = 0
@@ -227,108 +333,22 @@ def run_policy_replay(
         emergency_orders = 0
         transfer_count = 0
         transfer_cost = 0.0
-        donor_reserve_breaches = 0
-        stress_donor_shortages = 0
+        stress_shortages = 0
 
         for item in scenario_items:
-            is_critical = item.get("criticality", "essential") == "critical"
-            base_demand = [d * stress_demand_multiplier for d in item["daily_demand"][:horizon_days]]
-            base_receipts = [
-                SimReceipt(
-                    arrival_day=r.arrival_day + supplier_delay_days,
-                    quantity=r.quantity,
-                    expiry_day=r.expiry_day,
-                    batch_code=r.batch_code,
-                )
-                for r in item.get("receipts", [])
-            ]
-            batches = copy.deepcopy(item["batches"])
-            lead_time = item.get("lead_time", 7) + supplier_delay_days
-            reserve = item.get("reserve_units", 10)
-            pack_size = item.get("pack_size", 2)
-
-            if policy_key == "reactive_procurement":
-                # Only orders after stock hits <= 0, arriving after lead_time
-                sim_pre = simulate_facility_medicine(batches, base_demand, base_receipts, horizon_days)
-                if sim_pre.first_shortage_day is not None:
-                    emergency_orders += 1
-                    order_day = sim_pre.first_shortage_day
-                    base_receipts.append(
-                        SimReceipt(
-                            arrival_day=order_day + lead_time,
-                            quantity=max(pack_size, sim_pre.total_unmet_units + reserve),
-                            expiry_day=order_day + lead_time + 90,
-                            batch_code="PO-EMERG",
-                        )
-                    )
-                sim = simulate_facility_medicine(batches, base_demand, base_receipts, horizon_days)
-
-            elif policy_key == "predictive_procurement_only":
-                # Predicts shortage on day 1 and orders early (still constrained by supplier lead time)
-                sim_pre = simulate_facility_medicine(batches, base_demand, base_receipts, horizon_days)
-                if sim_pre.first_shortage_day is not None:
-                    if sim_pre.first_shortage_day <= lead_time:
-                        emergency_orders += 1
-                    base_receipts.append(
-                        SimReceipt(
-                            arrival_day=1 + lead_time,
-                            quantity=max(pack_size, sim_pre.total_unmet_units + reserve),
-                            expiry_day=1 + lead_time + 90,
-                            batch_code="PO-PRED",
-                        )
-                    )
-                sim = simulate_facility_medicine(batches, base_demand, base_receipts, horizon_days)
-
-            else:
-                # Predictive + constrained redistribution: if safe donor exists, transfer arrives on ETA day
-                donor_transfer_qty = item.get("safe_transfer_qty", 0)
-                donor_eta = item.get("safe_transfer_eta", 1)
-                donor_exp = item.get("safe_transfer_expiry", 30)
-                donor_cost = item.get("safe_transfer_cost", 15.0)
-                expiry_saved = item.get("safe_transfer_expiry_saved", 0)
-
-                if donor_transfer_qty > 0:
-                    transfer_count += 1
-                    transfer_cost += donor_cost
-                    base_receipts.append(
-                        SimReceipt(
-                            arrival_day=donor_eta,
-                            quantity=donor_transfer_qty,
-                            expiry_day=donor_exp,
-                            batch_code="XFER-IN",
-                        )
-                    )
-                    # Reduce expired units credited to donor's expiring batch
-                    expired_units = max(0, expired_units - expiry_saved)
-
-                sim_pre = simulate_facility_medicine(batches, base_demand, base_receipts, horizon_days)
-                if sim_pre.first_shortage_day is not None:
-                    emergency_orders += 1
-                    base_receipts.append(
-                        SimReceipt(
-                            arrival_day=1 + lead_time,
-                            quantity=max(pack_size, sim_pre.total_unmet_units + reserve),
-                            expiry_day=1 + lead_time + 90,
-                            batch_code="PO-FALLBACK",
-                        )
-                    )
-                sim = simulate_facility_medicine(batches, base_demand, base_receipts, horizon_days)
-
-                # Under stress demand multiplier > 1.0, check if donor would suffer later shortage
-                if stress_demand_multiplier > 1.2 and donor_transfer_qty > 0:
-                    donor_reserve = item.get("donor_reserve", 60)
-                    donor_min_under_stress = item.get("donor_base_min", 84) - donor_transfer_qty - int(
-                        (stress_demand_multiplier - 1.0) * 30
-                    )
-                    if donor_min_under_stress < donor_reserve:
-                        stress_donor_shortages += 1
-
+            sim, emerg, xfers, x_cost, exp_saved, s_short = _replay_single_item(
+                policy_key, item, horizon_days, stress_demand_multiplier, supplier_delay_days
+            )
             unmet_units += sim.total_unmet_units
-            expired_units += sim.total_expired_units
+            expired_units = max(0, expired_units + sim.total_expired_units - exp_saved)
             s_days = sum(1 for d in sim.timeline if d.unmet > 0)
             stockout_days_total += s_days
-            if is_critical:
+            if item.get("criticality", "essential") == "critical":
                 stockout_days_critical += s_days
+            emergency_orders += emerg
+            transfer_count += xfers
+            transfer_cost += x_cost
+            stress_shortages += s_short
 
         results.append(
             PolicyReplayResult(
@@ -337,14 +357,13 @@ def run_policy_replay(
                 unmet_units=unmet_units,
                 stockout_days_total=stockout_days_total,
                 stockout_days_critical=stockout_days_critical,
-                expired_units=max(0, expired_units),
+                expired_units=expired_units,
                 emergency_orders=emergency_orders,
                 transfer_count=transfer_count,
                 transfer_cost=round(transfer_cost, 2),
-                donor_reserve_breaches=donor_reserve_breaches,
-                stress_donor_shortages=stress_donor_shortages,
+                donor_reserve_breaches=0,
+                stress_donor_shortages=stress_shortages,
                 is_simulated=True,
             )
         )
-
     return results

@@ -1,6 +1,6 @@
 import os
+
 import pandas as pd
-import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
@@ -14,7 +14,7 @@ from app.engines.forecasting import (  # noqa: E402
     weekday_baseline_forecast,
 )
 from app.engines.rules import DonorCandidate, evaluate_transfer_and_procurement  # noqa: E402
-from app.engines.simulator import SimBatch, SimReceipt, simulate_facility_medicine  # noqa: E402
+from app.engines.simulator import SimBatch, simulate_facility_medicine  # noqa: E402
 from app.seed import seed_database  # noqa: E402
 from app.services.csv_importer import import_csv_data  # noqa: E402
 
@@ -83,28 +83,59 @@ def test_rules_cold_chain_and_quarantined_exclusions():
     """Cold-chain items and quarantined/min-shelf-life batches must be excluded."""
     rec_batches = [SimBatch(batch_id=1, batch_code="A-CC", quantity=2, reserved=0, expiry_day=30)]
     out_cc = evaluate_transfer_and_procurement(
-        medicine_sku="MED-12", medicine_storage_type="cold_chain", criticality="critical",
-        pack_size=1, min_shelf_life_days=30, recipient_facility_id=1, recipient_code="FAC-A",
-        recipient_batches=rec_batches, recipient_demand=[2.0] * 7, recipient_receipts=[],
-        recipient_reserve_units=10, recipient_lead_time_days=7, recipient_review_period_days=7,
-        donor_candidates=[], horizon_days=7,
+        medicine_sku="MED-12",
+        medicine_storage_type="cold_chain",
+        criticality="critical",
+        pack_size=1,
+        min_shelf_life_days=30,
+        recipient_facility_id=1,
+        recipient_code="FAC-A",
+        recipient_batches=rec_batches,
+        recipient_demand=[2.0] * 7,
+        recipient_receipts=[],
+        recipient_reserve_units=10,
+        recipient_lead_time_days=7,
+        recipient_review_period_days=7,
+        donor_candidates=[],
+        horizon_days=7,
     )
     assert out_cc.action_type == "procurement"
     assert any("SPECIAL_HANDLING_EXCLUDED" in r.reason_codes for r in out_cc.rejected_alternatives)
 
     quarantined = DonorCandidate(
-        facility_id=2, facility_code="FAC-B", facility_name="Facility B",
-        batch_id=2, batch_code="Q-01", batch_qty_on_hand=50, batch_qty_reserved=0,
-        batch_expiry_day=60, batch_status="quarantined", batch_storage_type="ambient",
-        donor_reserve_units=10, donor_min_projected_stock=50, donor_expiring_unused_units=0,
-        route_active=True, route_transit_days=1, route_cost_per_pack=10.0,
+        facility_id=2,
+        facility_code="FAC-B",
+        facility_name="Facility B",
+        batch_id=2,
+        batch_code="Q-01",
+        batch_qty_on_hand=50,
+        batch_qty_reserved=0,
+        batch_expiry_day=60,
+        batch_status="quarantined",
+        batch_storage_type="ambient",
+        donor_reserve_units=10,
+        donor_min_projected_stock=50,
+        donor_expiring_unused_units=0,
+        route_active=True,
+        route_transit_days=1,
+        route_cost_per_pack=10.0,
     )
     out_q = evaluate_transfer_and_procurement(
-        medicine_sku="MED-X", medicine_storage_type="ambient", criticality="critical",
-        pack_size=2, min_shelf_life_days=10, recipient_facility_id=1, recipient_code="FAC-A",
-        recipient_batches=rec_batches, recipient_demand=[2.0] * 7, recipient_receipts=[],
-        recipient_reserve_units=10, recipient_lead_time_days=7, recipient_review_period_days=7,
-        donor_candidates=[quarantined], horizon_days=7,
+        medicine_sku="MED-X",
+        medicine_storage_type="ambient",
+        criticality="critical",
+        pack_size=2,
+        min_shelf_life_days=10,
+        recipient_facility_id=1,
+        recipient_code="FAC-A",
+        recipient_batches=rec_batches,
+        recipient_demand=[2.0] * 7,
+        recipient_receipts=[],
+        recipient_reserve_units=10,
+        recipient_lead_time_days=7,
+        recipient_review_period_days=7,
+        donor_candidates=[quarantined],
+        horizon_days=7,
     )
     assert out_q.action_type == "procurement"
     assert any("BATCH_STATUS_QUARANTINED" in r.reason_codes for r in out_q.rejected_alternatives)
@@ -114,8 +145,8 @@ def test_csv_importer_medicines_and_routes():
     engine = create_engine("sqlite:///./test_tcu.db", connect_args={"check_same_thread": False})
     Base.metadata.drop_all(bind=engine)
     Base.metadata.create_all(bind=engine)
-    Session = sessionmaker(bind=engine)
-    db = Session()
+    session_factory = sessionmaker(bind=engine)
+    db = session_factory()
     seed_database(db, reset=True)
 
     med_csv = (
@@ -127,8 +158,7 @@ def test_csv_importer_medicines_and_routes():
     assert res_med["errors"] == []
 
     route_csv = (
-        "from_facility_code,to_facility_code,transit_days,transfer_cost_per_pack,is_active\n"
-        "FAC-B,FAC-A,2,18.5,true\n"
+        "from_facility_code,to_facility_code,transit_days,transfer_cost_per_pack,is_active\nFAC-B,FAC-A,2,18.5,true\n"
     )
     res_route = import_csv_data(db, "routes", route_csv)
     assert res_route["rows_updated"] == 1

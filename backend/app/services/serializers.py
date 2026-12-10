@@ -1,17 +1,18 @@
 import json
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any
+
 from ..models import AuditEvent, Batch, Facility, Medicine, PurchaseOrder, Route, TransferProposal
 
 
-def to_utc_iso(dt: Optional[datetime]) -> Optional[str]:
+def to_utc_iso(dt: datetime | None) -> str | None:
     """Format a datetime as UTC ISO-8601 with explicit Z suffix."""
     if dt is None:
         return None
     return dt.isoformat() if dt.tzinfo else f"{dt.isoformat()}Z"
 
 
-def serialize_proposal(prop: TransferProposal) -> Dict[str, Any]:
+def serialize_proposal(prop: TransferProposal) -> dict[str, Any]:
     """Serialize a TransferProposal ORM model into a JSON-safe dictionary."""
     return {
         "id": prop.id,
@@ -56,7 +57,7 @@ def serialize_proposal(prop: TransferProposal) -> Dict[str, Any]:
     }
 
 
-def serialize_audit_event(event: AuditEvent) -> Dict[str, Any]:
+def serialize_audit_event(event: AuditEvent) -> dict[str, Any]:
     """Serialize an AuditEvent ORM model with UTC Z timestamp."""
     return {
         "id": event.id,
@@ -72,19 +73,19 @@ def serialize_audit_event(event: AuditEvent) -> Dict[str, Any]:
 
 
 def build_network_overview_payload(
-    facilities: List[Facility],
-    medicines: List[Medicine],
-    batches: List[Batch],
-    pos: List[PurchaseOrder],
-    routes: List[Route],
-) -> Dict[str, Any]:
+    facilities: list[Facility],
+    medicines: list[Medicine],
+    batches: list[Batch],
+    pos: list[PurchaseOrder],
+    routes: list[Route],
+) -> dict[str, Any]:
     """Assemble network inventory matrix, routes, and batch-level expiry risks."""
     fac_by_id = {f.id: f for f in facilities}
     med_by_id = {m.id: m for m in medicines}
 
     stock_matrix = []
     for med in medicines:
-        row: Dict[str, Any] = {
+        row: dict[str, Any] = {
             "medicine_id": med.id,
             "sku_code": med.sku_code,
             "display_name": med.display_name,

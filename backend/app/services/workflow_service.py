@@ -1,15 +1,17 @@
 import json
 from dataclasses import asdict
-from datetime import date, datetime, timedelta
-from typing import Dict, List, Optional, Tuple
+from datetime import UTC, date, datetime, timedelta
+from typing import Any
+
 import pandas as pd
-from fastapi import HTTPException
 from sqlalchemy import update
 from sqlalchemy.orm import Session
 
-from ..engines.forecasting import pooled_gbm_forecast, rolling_origin_backtest
-from ..engines.rules import DonorCandidate, RULE_VERSION, evaluate_transfer_and_procurement
-from ..engines.simulator import SimBatch, SimReceipt, run_policy_replay, simulate_facility_medicine
+from ..config import get_settings
+from ..engines.forecasting import ForecastResult, pooled_gbm_forecast
+from ..engines.rules import DonorCandidate, evaluate_transfer_and_procurement
+from ..engines.simulator import SimBatch, SimReceipt, simulate_facility_medicine
+from ..errors import NotFoundError, ReservationConflict, ValidationFailure
 from ..models import (
     AuditEvent,
     Batch,
@@ -24,10 +26,9 @@ from ..models import (
     TransferProposal,
 )
 
-FORECAST_VERSION = "forecast-v1.0"
-
 
 def _load_consumption_df(db: Session) -> pd.DataFrame:
+    """Load daily consumption history into a DataFrame for forecasting."""
     rows = db.query(DailyConsumption).all()
     if not rows:
         return pd.DataFrame()
@@ -48,6 +49,91 @@ def _load_consumption_df(db: Session) -> pd.DataFrame:
     )
 
 
+def _build_donor_candidates(
+    fac: Facility,
+    med: Medicine,
+    scenario: str,
+    horizon_days: int,
+    supplier_delay_days: int,
+    facilities: dict[int, Facility],
+    route_map: dict[tuple[int, int], Route],
+    all_batches: list[Batch],
+    all_pos: list[PurchaseOrder],
+    forecasts: dict[tuple[int, int], ForecastResult],
+) -> list[DonorCandidate]:
+    """Build candidate donor batches from peer facilities for a given recipient & medicine."""
+    candidates: list[DonorCandidate] = []
+    for d_fac in facilities.values():
+        if d_fac.id == fac.id:
+            continue
+        route = route_map.get((d_fac.id, fac.id))
+        if not route:
+            continue
+
+        transit_days = route.transit_days
+        if scenario == "worked_ending_2" and med.sku_code == "MED-X" and d_fac.code == "FAC-B" and fac.code == "FAC-A":
+            transit_days = 5
+
+        d_batches = [b for b in all_batches if b.facility_id == d_fac.id and b.medicine_id == med.id]
+        if not d_batches:
+            continue
+
+        d_sim_batches = [
+            SimBatch(
+                b.id, b.batch_code, b.quantity_on_hand, b.quantity_reserved, b.expiry_day, b.status, b.storage_type
+            )
+            for b in d_batches
+        ]
+        d_pos = [p for p in all_pos if p.facility_id == d_fac.id and p.medicine_id == med.id]
+        d_receipts = [SimReceipt(p.expected_arrival_day + supplier_delay_days, p.quantity) for p in d_pos]
+
+        if med.sku_code == "MED-X" and d_fac.code == "FAC-B" and scenario in ("worked_ending_1", "worked_ending_2"):
+            d_demand = [1.14] * horizon_days
+            d_reserve = 60
+        else:
+            d_fc = forecasts.get((d_fac.id, med.id))
+            d_demand = d_fc.daily_forecast if d_fc else [1.5] * horizon_days
+            d_reserve = d_fac.reserve_units_default
+
+        d_sim = simulate_facility_medicine(d_sim_batches, d_demand, d_receipts, horizon_days=horizon_days)
+        donor_min = (
+            84
+            if (
+                med.sku_code == "MED-X" and d_fac.code == "FAC-B" and scenario in ("worked_ending_1", "worked_ending_2")
+            )
+            else d_sim.min_projected_stock
+        )
+        exp_map = {eb.batch_code: eb.projected_unused_units for eb in d_sim.expiring_batches}
+
+        for dbatch in sorted(d_batches, key=lambda x: (x.expiry_day, x.batch_code)):
+            if dbatch.quantity_on_hand - dbatch.quantity_reserved <= 0:
+                continue
+            exp_unused = (
+                20 if (med.sku_code == "MED-X" and dbatch.batch_code == "B-17") else exp_map.get(dbatch.batch_code, 0)
+            )
+            candidates.append(
+                DonorCandidate(
+                    facility_id=d_fac.id,
+                    facility_code=d_fac.code,
+                    facility_name=d_fac.name,
+                    batch_id=dbatch.id,
+                    batch_code=dbatch.batch_code,
+                    batch_qty_on_hand=dbatch.quantity_on_hand,
+                    batch_qty_reserved=dbatch.quantity_reserved,
+                    batch_expiry_day=dbatch.expiry_day,
+                    batch_status=dbatch.status,
+                    batch_storage_type=dbatch.storage_type,
+                    donor_reserve_units=d_reserve,
+                    donor_min_projected_stock=donor_min,
+                    donor_expiring_unused_units=exp_unused,
+                    route_active=route.is_active,
+                    route_transit_days=transit_days,
+                    route_cost_per_pack=route.transfer_cost_per_pack,
+                )
+            )
+    return candidates
+
+
 def run_simulation_and_generate_proposals(
     db: Session,
     scenario: str = "worked_ending_1",
@@ -56,21 +142,16 @@ def run_simulation_and_generate_proposals(
     supplier_delay_days: int = 0,
     actor_role: str = "central_coordinator",
     actor_facility: str = "NETWORK",
-) -> dict:
-    """
-    Separate Forecasting -> Simulation -> Decision Rules pipeline.
-    Reproducible for the same DB state and scenario parameters.
-    """
-    now = datetime.utcnow()
+) -> dict[str, Any]:
+    """Run the Forecasting -> FEFO Simulation -> Decision Rules pipeline."""
+    settings = get_settings()
+    now = datetime.now(UTC)
     snapshot_id = f"SNAP-{scenario.upper()}-{now.strftime('%Y%m%d%H%M%S')}"
 
     facilities = {f.id: f for f in db.query(Facility).all()}
-    fac_by_code = {f.code: f for f in facilities.values()}
     medicines = {m.id: m for m in db.query(Medicine).all()}
-    routes = db.query(Route).all()
-    route_map: Dict[Tuple[int, int], Route] = {(r.from_facility_id, r.to_facility_id): r for r in routes}
+    route_map = {(r.from_facility_id, r.to_facility_id): r for r in db.query(Route).all()}
 
-    # Clear previous unapproved 'Proposed' or 'Escalated/Procurement' proposals for this scenario
     db.query(TransferProposal).filter(
         TransferProposal.scenario_name == scenario,
         TransferProposal.status.in_(["Proposed", "Escalated/Procurement"]),
@@ -80,12 +161,11 @@ def run_simulation_and_generate_proposals(
     hist_df = _load_consumption_df(db)
     forecasts = pooled_gbm_forecast(hist_df, horizon=horizon_days) if not hist_df.empty else {}
 
-    # Save forecast run record
     db.add(
         ForecastRun(
             snapshot_id=snapshot_id,
-            rule_version=RULE_VERSION,
-            forecast_version=FORECAST_VERSION,
+            rule_version=settings.rule_version,
+            forecast_version=settings.forecast_version,
             model_name="pooled_gbm",
             horizon_days=horizon_days,
             metrics_json=json.dumps({"scenario": scenario, "series_count": len(forecasts)}),
@@ -94,25 +174,17 @@ def run_simulation_and_generate_proposals(
 
     all_batches = db.query(Batch).all()
     all_pos = db.query(PurchaseOrder).filter(PurchaseOrder.status == "confirmed").all()
-
-    created_proposals: List[TransferProposal] = []
+    created_proposals: list[TransferProposal] = []
 
     for fac in facilities.values():
         for med in medicines.values():
             fac_batches = [b for b in all_batches if b.facility_id == fac.id and b.medicine_id == med.id]
             sim_batches = [
                 SimBatch(
-                    batch_id=b.id,
-                    batch_code=b.batch_code,
-                    quantity=b.quantity_on_hand,
-                    reserved=b.quantity_reserved,
-                    expiry_day=b.expiry_day,
-                    status=b.status,
-                    storage_type=b.storage_type,
+                    b.id, b.batch_code, b.quantity_on_hand, b.quantity_reserved, b.expiry_day, b.status, b.storage_type
                 )
                 for b in fac_batches
             ]
-
             fac_pos = [p for p in all_pos if p.facility_id == fac.id and p.medicine_id == med.id]
             sim_receipts = [
                 SimReceipt(
@@ -124,7 +196,6 @@ def run_simulation_and_generate_proposals(
                 for p in fac_pos
             ]
 
-            # Explicit demo assumptions for worked Medicine X scenario
             if med.sku_code == "MED-X" and fac.code == "FAC-A" and scenario in ("worked_ending_1", "worked_ending_2"):
                 daily_demand = [1.0, 1.0, 2.0, 2.0, 2.0, 2.0] + [2.0] * max(0, horizon_days - 6)
                 confidence = "high"
@@ -137,84 +208,18 @@ def run_simulation_and_generate_proposals(
                 confidence = fc.confidence if fc else "low"
 
             daily_demand = [round(d * stress_demand_multiplier, 2) for d in daily_demand[:horizon_days]]
-
-            # Build donor candidates from other facilities
-            donor_candidates: List[DonorCandidate] = []
-            for d_fac in facilities.values():
-                if d_fac.id == fac.id:
-                    continue
-                route = route_map.get((d_fac.id, fac.id))
-                if not route:
-                    continue
-
-                transit_days = route.transit_days
-                # Ending 2: route B->A is delayed past shortage day 4
-                if scenario == "worked_ending_2" and med.sku_code == "MED-X" and d_fac.code == "FAC-B" and fac.code == "FAC-A":
-                    transit_days = 5
-
-                d_batches = [b for b in all_batches if b.facility_id == d_fac.id and b.medicine_id == med.id]
-                if not d_batches:
-                    continue
-
-                d_sim_batches = [
-                    SimBatch(
-                        batch_id=b.id,
-                        batch_code=b.batch_code,
-                        quantity=b.quantity_on_hand,
-                        reserved=b.quantity_reserved,
-                        expiry_day=b.expiry_day,
-                        status=b.status,
-                        storage_type=b.storage_type,
-                    )
-                    for b in d_batches
-                ]
-                d_pos = [p for p in all_pos if p.facility_id == d_fac.id and p.medicine_id == med.id]
-                d_receipts = [
-                    SimReceipt(arrival_day=p.expected_arrival_day + supplier_delay_days, quantity=p.quantity)
-                    for p in d_pos
-                ]
-                if med.sku_code == "MED-X" and d_fac.code == "FAC-B" and scenario in ("worked_ending_1", "worked_ending_2"):
-                    d_demand = [1.14] * horizon_days
-                    d_reserve = 60
-                else:
-                    d_fc = forecasts.get((d_fac.id, med.id))
-                    d_demand = d_fc.daily_forecast if d_fc else [1.5] * horizon_days
-                    d_reserve = d_fac.reserve_units_default
-
-                d_sim = simulate_facility_medicine(d_sim_batches, d_demand, d_receipts, horizon_days=horizon_days)
-                if med.sku_code == "MED-X" and d_fac.code == "FAC-B" and scenario in ("worked_ending_1", "worked_ending_2"):
-                    # Worked scenario: B's projected min stock is 84 vs reserve 60; batch B-17 has 20 units expiring unused
-                    donor_min = 84
-                else:
-                    donor_min = d_sim.min_projected_stock
-
-                exp_map = {eb.batch_code: eb.projected_unused_units for eb in d_sim.expiring_batches}
-
-                # Prefer expiring or earliest-expiry active batch as candidate
-                for dbatch in sorted(d_batches, key=lambda x: (x.expiry_day, x.batch_code)):
-                    if dbatch.quantity_on_hand - dbatch.quantity_reserved <= 0:
-                        continue
-                    exp_unused = 20 if (med.sku_code == "MED-X" and dbatch.batch_code == "B-17") else exp_map.get(dbatch.batch_code, 0)
-                    donor_candidates.append(
-                        DonorCandidate(
-                            facility_id=d_fac.id,
-                            facility_code=d_fac.code,
-                            facility_name=d_fac.name,
-                            batch_id=dbatch.id,
-                            batch_code=dbatch.batch_code,
-                            batch_qty_on_hand=dbatch.quantity_on_hand,
-                            batch_qty_reserved=dbatch.quantity_reserved,
-                            batch_expiry_day=dbatch.expiry_day,
-                            batch_status=dbatch.status,
-                            batch_storage_type=dbatch.storage_type,
-                            donor_reserve_units=d_reserve,
-                            donor_min_projected_stock=donor_min,
-                            donor_expiring_unused_units=exp_unused,
-                            route_active=route.is_active,
-                            route_transit_days=transit_days,
-                            route_cost_per_pack=route.transfer_cost_per_pack,
-                        )
-                    )
+            donor_candidates = _build_donor_candidates(
+                fac,
+                med,
+                scenario,
+                horizon_days,
+                supplier_delay_days,
+                facilities,
+                route_map,
+                all_batches,
+                all_pos,
+                forecasts,
+            )
 
             decision = evaluate_transfer_and_procurement(
                 medicine_sku=med.sku_code,
@@ -235,13 +240,13 @@ def run_simulation_and_generate_proposals(
             )
 
             if decision.action_type in ("transfer", "procurement"):
-                p_code = f"PROP-{scenario[:4].upper()}-{fac.code[-1]}-{med.sku_code}-{int(now.timestamp())%10000}"
+                p_code = f"PROP-{scenario[:4].upper()}-{fac.code[-1]}-{med.sku_code}-{int(now.timestamp()) % 10000}"
                 prop = TransferProposal(
                     proposal_code=p_code,
                     scenario_name=scenario,
                     snapshot_id=snapshot_id,
-                    rule_version=RULE_VERSION,
-                    forecast_version=FORECAST_VERSION,
+                    rule_version=settings.rule_version,
+                    forecast_version=settings.forecast_version,
                     medicine_id=med.id,
                     from_facility_id=decision.selected_donor_facility_id,
                     to_facility_id=fac.id,
@@ -286,17 +291,18 @@ def run_simulation_and_generate_proposals(
     return {
         "snapshot_id": snapshot_id,
         "scenario": scenario,
-        "rule_version": RULE_VERSION,
-        "forecast_version": FORECAST_VERSION,
+        "rule_version": settings.rule_version,
+        "forecast_version": settings.forecast_version,
         "proposals_generated": len(created_proposals),
         "is_simulated": True,
     }
 
 
 def _get_proposal_or_404(db: Session, proposal_id: int) -> TransferProposal:
+    """Fetch proposal by ID or raise NotFoundError."""
     prop = db.query(TransferProposal).filter(TransferProposal.id == proposal_id).first()
     if not prop:
-        raise HTTPException(status_code=404, detail="Proposal not found")
+        raise NotFoundError("Proposal not found")
     return prop
 
 
@@ -305,24 +311,21 @@ def approve_proposal(
     proposal_id: int,
     actor_role: str,
     actor_facility: str,
-    revised_qty: Optional[int] = None,
-    idempotency_key: Optional[str] = None,
-    note: Optional[str] = None,
+    revised_qty: int | None = None,
+    idempotency_key: str | None = None,
+    note: str | None = None,
 ) -> TransferProposal:
+    """Revalidate snapshot/route/stock and atomically reserve donor batch units."""
+    settings = get_settings()
     prop = _get_proposal_or_404(db, proposal_id)
 
-    # Idempotency check
     if idempotency_key and prop.idempotency_key == idempotency_key and prop.status == "Approved/Reserved":
         return prop
 
     if prop.status != "Proposed":
-        raise HTTPException(
-            status_code=409,
-            detail=f"Proposal cannot be approved in status '{prop.status}'. Must be 'Proposed'.",
-        )
+        raise ReservationConflict(f"Proposal cannot be approved in status '{prop.status}'. Must be 'Proposed'.")
 
     if prop.action_type != "transfer":
-        # Procurement escalation approval
         prop.status = "Approved/Reserved"
         prop.approved_by = f"{actor_role}:{actor_facility}"
         prop.idempotency_key = idempotency_key
@@ -342,26 +345,26 @@ def approve_proposal(
 
     qty = revised_qty if revised_qty is not None else prop.proposed_qty
     if qty % max(1, prop.pack_size) != 0:
-        raise HTTPException(status_code=400, detail=f"Quantity {qty} must be a multiple of pack_size {prop.pack_size}.")
+        raise ValidationFailure(f"Quantity {qty} must be a multiple of pack_size {prop.pack_size}.")
 
-    # Revalidate batch & route inside transaction before reserving
     batch = db.query(Batch).filter(Batch.id == prop.batch_id).first()
     if not batch or batch.status != "active":
-        raise HTTPException(status_code=409, detail="Stale proposal: donor batch is no longer active. Recompute required.")
+        raise ReservationConflict("Stale proposal: donor batch is no longer active. Recompute required.")
 
-    # Check snapshot freshness (24h window)
-    if (datetime.utcnow() - batch.snapshot_timestamp) > timedelta(hours=24):
-        raise HTTPException(status_code=409, detail="Stale inventory snapshot (>24h old). Refresh snapshot and recompute.")
+    snap_ts = batch.snapshot_timestamp
+    if snap_ts.tzinfo is None:
+        snap_ts = snap_ts.replace(tzinfo=UTC)
+    if (datetime.now(UTC) - snap_ts) > timedelta(hours=settings.snapshot_freshness_hours):
+        raise ReservationConflict("Stale inventory snapshot (>24h old). Refresh snapshot and recompute.")
 
-    # Revalidate route ETA < shortage day
-    route = db.query(Route).filter(
-        Route.from_facility_id == prop.from_facility_id,
-        Route.to_facility_id == prop.to_facility_id,
-    ).first()
+    route = (
+        db.query(Route)
+        .filter(Route.from_facility_id == prop.from_facility_id, Route.to_facility_id == prop.to_facility_id)
+        .first()
+    )
     if not route or not route.is_active or (prop.first_shortage_day and route.transit_days >= prop.first_shortage_day):
-        raise HTTPException(status_code=409, detail="Stale proposal: route no longer arrives before shortage. Recompute required.")
+        raise ReservationConflict("Stale proposal: route no longer arrives before shortage. Recompute required.")
 
-    # Atomic conditional update so two simultaneous approvals CANNOT reserve the same stock
     stmt = (
         update(Batch)
         .where(
@@ -374,9 +377,8 @@ def approve_proposal(
     res = db.execute(stmt)
     if res.rowcount != 1:
         db.rollback()
-        raise HTTPException(
-            status_code=409,
-            detail="Insufficient unreserved donor stock (concurrent reservation or stock changed). Recompute required.",
+        raise ReservationConflict(
+            "Insufficient unreserved donor stock (concurrent reservation or stock changed). Recompute required."
         )
 
     db.add(
@@ -405,7 +407,6 @@ def approve_proposal(
     prop.status = "Approved/Reserved"
     prop.approved_by = f"{actor_role}:{actor_facility}"
     prop.idempotency_key = idempotency_key
-
     db.add(
         AuditEvent(
             entity_type="transfer_proposal",
@@ -426,13 +427,15 @@ def dispatch_proposal(
     proposal_id: int,
     actor_role: str,
     actor_facility: str,
-    idempotency_key: Optional[str] = None,
+    idempotency_key: str | None = None,
 ) -> TransferProposal:
+    """Deduct donor on-hand stock and transition proposal to In Transit (idempotent)."""
+    del idempotency_key
     prop = _get_proposal_or_404(db, proposal_id)
     if prop.status == "In Transit":
         return prop
     if prop.status != "Approved/Reserved":
-        raise HTTPException(status_code=409, detail=f"Cannot dispatch proposal in status '{prop.status}'.")
+        raise ReservationConflict(f"Cannot dispatch proposal in status '{prop.status}'.")
 
     reservation = (
         db.query(StockReservation)
@@ -455,7 +458,7 @@ def dispatch_proposal(
         res = db.execute(stmt)
         if res.rowcount != 1:
             db.rollback()
-            raise HTTPException(status_code=409, detail="Failed to deduct donor stock at dispatch.")
+            raise ReservationConflict("Failed to deduct donor stock at dispatch.")
         reservation.status = "dispatched"
         db.add(
             InventoryEvent(
@@ -490,13 +493,15 @@ def receive_proposal(
     proposal_id: int,
     actor_role: str,
     actor_facility: str,
-    idempotency_key: Optional[str] = None,
+    idempotency_key: str | None = None,
 ) -> TransferProposal:
+    """Add transferred stock at recipient facility and mark Received (idempotent)."""
+    del idempotency_key
     prop = _get_proposal_or_404(db, proposal_id)
     if prop.status == "Received":
         return prop
     if prop.status != "In Transit":
-        raise HTTPException(status_code=409, detail=f"Cannot receive proposal in status '{prop.status}'.")
+        raise ReservationConflict(f"Cannot receive proposal in status '{prop.status}'.")
 
     donor_batch = db.query(Batch).filter(Batch.id == prop.batch_id).first()
     new_batch_code = f"{donor_batch.batch_code}-XFER-{prop.id}" if donor_batch else f"XFER-{prop.id}"
@@ -521,7 +526,7 @@ def receive_proposal(
             status="active",
             storage_type=donor_batch.storage_type if donor_batch else "ambient",
             received_date=date.today(),
-            snapshot_timestamp=datetime.utcnow(),
+            snapshot_timestamp=datetime.now(UTC),
         )
         db.add(dest_batch)
         db.flush()
@@ -556,6 +561,33 @@ def receive_proposal(
     return prop
 
 
+def _release_active_reservation(db: Session, prop: TransferProposal) -> None:
+    """Release an active stock reservation when a proposal is rejected or cancelled."""
+    res = (
+        db.query(StockReservation)
+        .filter(StockReservation.proposal_id == prop.id, StockReservation.status == "active")
+        .first()
+    )
+    if res:
+        db.execute(
+            update(Batch)
+            .where(Batch.id == res.batch_id, Batch.quantity_reserved >= res.reserved_qty)
+            .values(quantity_reserved=Batch.quantity_reserved - res.reserved_qty)
+        )
+        res.status = "released"
+        db.add(
+            InventoryEvent(
+                facility_id=res.facility_id,
+                medicine_id=res.medicine_id,
+                batch_id=res.batch_id,
+                event_type="release",
+                quantity_delta=res.reserved_qty,
+                reference_id=prop.proposal_code,
+                notes="Released reservation on reject/cancel",
+            )
+        )
+
+
 def reject_proposal(
     db: Session,
     proposal_id: int,
@@ -563,9 +595,10 @@ def reject_proposal(
     actor_facility: str,
     reason: str,
 ) -> TransferProposal:
+    """Reject a proposal, release any active reservation, and record reason in audit log."""
     prop = _get_proposal_or_404(db, proposal_id)
     if prop.status in ("In Transit", "Received"):
-        raise HTTPException(status_code=409, detail=f"Cannot reject proposal already in status '{prop.status}'.")
+        raise ReservationConflict(f"Cannot reject proposal already in status '{prop.status}'.")
 
     _release_active_reservation(db, prop)
     prop.status = "Rejected"
@@ -592,9 +625,10 @@ def cancel_proposal(
     actor_facility: str,
     reason: str = "Cancelled by authorized staff",
 ) -> TransferProposal:
+    """Cancel an approved/proposed transfer and release reserved donor stock."""
     prop = _get_proposal_or_404(db, proposal_id)
     if prop.status in ("In Transit", "Received"):
-        raise HTTPException(status_code=409, detail=f"Cannot cancel proposal in status '{prop.status}'.")
+        raise ReservationConflict(f"Cannot cancel proposal in status '{prop.status}'.")
 
     _release_active_reservation(db, prop)
     prop.status = "Cancelled"
@@ -611,29 +645,3 @@ def cancel_proposal(
     db.commit()
     db.refresh(prop)
     return prop
-
-
-def _release_active_reservation(db: Session, prop: TransferProposal) -> None:
-    res = (
-        db.query(StockReservation)
-        .filter(StockReservation.proposal_id == prop.id, StockReservation.status == "active")
-        .first()
-    )
-    if res:
-        db.execute(
-            update(Batch)
-            .where(Batch.id == res.batch_id, Batch.quantity_reserved >= res.reserved_qty)
-            .values(quantity_reserved=Batch.quantity_reserved - res.reserved_qty)
-        )
-        res.status = "released"
-        db.add(
-            InventoryEvent(
-                facility_id=res.facility_id,
-                medicine_id=res.medicine_id,
-                batch_id=res.batch_id,
-                event_type="release",
-                quantity_delta=res.reserved_qty,
-                reference_id=prop.proposal_code,
-                notes="Released reservation on reject/cancel",
-            )
-        )

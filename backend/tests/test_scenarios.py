@@ -1,50 +1,15 @@
-import os
-from datetime import datetime, timedelta
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta
 
-import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker
 
-# Use an isolated test SQLite DB
-os.environ["DATABASE_URL"] = "sqlite:///./test_tcu.db"
-
-from app.db import Base, get_db  # noqa: E402
-from app.engines.rules import DonorCandidate, evaluate_transfer_and_procurement  # noqa: E402
-from app.engines.simulator import SimBatch, SimReceipt, run_policy_replay, simulate_facility_medicine  # noqa: E402
-from app.main import app  # noqa: E402
-from app.models import Batch, Facility, Medicine, TransferProposal  # noqa: E402
-from app.seed import seed_database  # noqa: E402
-from app.services.csv_importer import import_csv_data  # noqa: E402
-from app.services.workflow_service import run_simulation_and_generate_proposals  # noqa: E402
-
-
-TEST_DB_URL = "sqlite:///./test_tcu.db"
-test_engine = create_engine(TEST_DB_URL, connect_args={"check_same_thread": False, "timeout": 30})
-TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=test_engine)
-
-
-def override_get_db():
-    db = TestingSessionLocal()
-    try:
-        yield db
-    finally:
-        db.close()
-
-
-app.dependency_overrides[get_db] = override_get_db
-
-
-@pytest.fixture(autouse=True)
-def setup_clean_db():
-    Base.metadata.drop_all(bind=test_engine)
-    Base.metadata.create_all(bind=test_engine)
-    db = TestingSessionLocal()
-    seed_database(db, reset=True)
-    db.close()
-    yield
-    Base.metadata.drop_all(bind=test_engine)
+from app.engines.rules import DonorCandidate, evaluate_transfer_and_procurement
+from app.engines.simulator import SimBatch, SimReceipt, simulate_facility_medicine
+from app.main import app
+from app.models import Batch, TransferProposal
+from app.services.csv_importer import import_csv_data
+from app.services.workflow_service import run_simulation_and_generate_proposals
+from conftest import TestingSessionLocal
 
 
 def test_medicine_x_baseline_shortage_day_4_and_5_unit_gap():
@@ -66,27 +31,59 @@ def test_decision_engine_worked_ending_1_and_ending_2():
     receipts = [SimReceipt(arrival_day=7, quantity=40, expiry_day=97, batch_code="PO-7")]
 
     cand_b = DonorCandidate(
-        facility_id=2, facility_code="FAC-B", facility_name="Facility B",
-        batch_id=3, batch_code="B-17", batch_qty_on_hand=20, batch_qty_reserved=0,
-        batch_expiry_day=12, batch_status="active", batch_storage_type="ambient",
-        donor_reserve_units=60, donor_min_projected_stock=84,
-        donor_expiring_unused_units=20, route_active=True, route_transit_days=1, route_cost_per_pack=12.0,
+        facility_id=2,
+        facility_code="FAC-B",
+        facility_name="Facility B",
+        batch_id=3,
+        batch_code="B-17",
+        batch_qty_on_hand=20,
+        batch_qty_reserved=0,
+        batch_expiry_day=12,
+        batch_status="active",
+        batch_storage_type="ambient",
+        donor_reserve_units=60,
+        donor_min_projected_stock=84,
+        donor_expiring_unused_units=20,
+        route_active=True,
+        route_transit_days=1,
+        route_cost_per_pack=12.0,
     )
     cand_c = DonorCandidate(
-        facility_id=3, facility_code="FAC-C", facility_name="Facility C",
-        batch_id=5, batch_code="C-09", batch_qty_on_hand=20, batch_qty_reserved=0,
-        batch_expiry_day=45, batch_status="active", batch_storage_type="ambient",
-        donor_reserve_units=19, donor_min_projected_stock=20,
-        donor_expiring_unused_units=0, route_active=True, route_transit_days=1, route_cost_per_pack=14.0,
+        facility_id=3,
+        facility_code="FAC-C",
+        facility_name="Facility C",
+        batch_id=5,
+        batch_code="C-09",
+        batch_qty_on_hand=20,
+        batch_qty_reserved=0,
+        batch_expiry_day=45,
+        batch_status="active",
+        batch_storage_type="ambient",
+        donor_reserve_units=19,
+        donor_min_projected_stock=20,
+        donor_expiring_unused_units=0,
+        route_active=True,
+        route_transit_days=1,
+        route_cost_per_pack=14.0,
     )
 
     # Ending 1: Safe transfer
     out1 = evaluate_transfer_and_procurement(
-        medicine_sku="MED-X", medicine_storage_type="ambient", criticality="critical",
-        pack_size=2, min_shelf_life_days=10, recipient_facility_id=1, recipient_code="FAC-A",
-        recipient_batches=rec_batches, recipient_demand=demand, recipient_receipts=receipts,
-        recipient_reserve_units=15, recipient_lead_time_days=7, recipient_review_period_days=7,
-        donor_candidates=[cand_b, cand_c], horizon_days=8,
+        medicine_sku="MED-X",
+        medicine_storage_type="ambient",
+        criticality="critical",
+        pack_size=2,
+        min_shelf_life_days=10,
+        recipient_facility_id=1,
+        recipient_code="FAC-A",
+        recipient_batches=rec_batches,
+        recipient_demand=demand,
+        recipient_receipts=receipts,
+        recipient_reserve_units=15,
+        recipient_lead_time_days=7,
+        recipient_review_period_days=7,
+        donor_candidates=[cand_b, cand_c],
+        horizon_days=8,
     )
     assert out1.action_type == "transfer"
     assert out1.selected_donor_code == "FAC-B"
@@ -95,16 +92,28 @@ def test_decision_engine_worked_ending_1_and_ending_2():
     assert out1.eta_day == 1
     assert out1.expiry_saved_units == 6
     assert out1.timeline_after[3].unmet == 0  # day 4 unmet becomes 0
-    assert any(r.facility_code == "FAC-C" and "DONOR_RESERVE_BREACH" in r.reason_codes for r in out1.rejected_alternatives)
+    assert any(
+        r.facility_code == "FAC-C" and "DONOR_RESERVE_BREACH" in r.reason_codes for r in out1.rejected_alternatives
+    )
 
     # Ending 2: Route B->A delayed to day 5 (after day-4 shortage) -> Refuses & escalates
     cand_b_delayed = DonorCandidate(**{**cand_b.__dict__, "route_transit_days": 5})
     out2 = evaluate_transfer_and_procurement(
-        medicine_sku="MED-X", medicine_storage_type="ambient", criticality="critical",
-        pack_size=2, min_shelf_life_days=10, recipient_facility_id=1, recipient_code="FAC-A",
-        recipient_batches=rec_batches, recipient_demand=demand, recipient_receipts=receipts,
-        recipient_reserve_units=15, recipient_lead_time_days=7, recipient_review_period_days=7,
-        donor_candidates=[cand_b_delayed, cand_c], horizon_days=8,
+        medicine_sku="MED-X",
+        medicine_storage_type="ambient",
+        criticality="critical",
+        pack_size=2,
+        min_shelf_life_days=10,
+        recipient_facility_id=1,
+        recipient_code="FAC-A",
+        recipient_batches=rec_batches,
+        recipient_demand=demand,
+        recipient_receipts=receipts,
+        recipient_reserve_units=15,
+        recipient_lead_time_days=7,
+        recipient_review_period_days=7,
+        donor_candidates=[cand_b_delayed, cand_c],
+        horizon_days=8,
     )
     assert out2.action_type == "procurement"
     assert out2.status == "Escalated/Procurement"
@@ -129,11 +138,15 @@ def test_api_lifecycle_idempotency_and_permissions():
     assert med_x_prop["from_facility_code"] == "FAC-B"
 
     # Viewer cannot approve
-    r_view = client.post(f"/proposals/{pid}/approve", json={}, headers={"X-Demo-Role": "viewer", "X-Demo-Facility": "FAC-B"})
+    r_view = client.post(
+        f"/proposals/{pid}/approve", json={}, headers={"X-Demo-Role": "viewer", "X-Demo-Facility": "FAC-B"}
+    )
     assert r_view.status_code == 403
 
     # Pharmacist at FAC-C cannot approve FAC-B donor stock
-    r_wrong = client.post(f"/proposals/{pid}/approve", json={}, headers={"X-Demo-Role": "pharmacist", "X-Demo-Facility": "FAC-C"})
+    r_wrong = client.post(
+        f"/proposals/{pid}/approve", json={}, headers={"X-Demo-Role": "pharmacist", "X-Demo-Facility": "FAC-C"}
+    )
     assert r_wrong.status_code == 403
 
     # Pharmacist at FAC-B approves with idempotency key
@@ -163,7 +176,9 @@ def test_api_lifecycle_idempotency_and_permissions():
     assert r_disp.json()["status"] == "In Transit"
 
     # Idempotent repeat dispatch does not double-deduct
-    client.post(f"/proposals/{pid}/dispatch", json={}, headers={"X-Demo-Role": "pharmacist", "X-Demo-Facility": "FAC-B"})
+    client.post(
+        f"/proposals/{pid}/dispatch", json={}, headers={"X-Demo-Role": "pharmacist", "X-Demo-Facility": "FAC-B"}
+    )
 
     db = TestingSessionLocal()
     b17 = db.query(Batch).filter(Batch.batch_code == "B-17").first()
@@ -316,16 +331,22 @@ def test_cancel_releases_reservation_csv_http_and_backtest():
     pid = med_x_prop["id"]
 
     # Approve then cancel -> reservation must be released back to 0
-    assert client.post(
-        f"/proposals/{pid}/approve",
-        json={},
-        headers={"X-Demo-Role": "central_coordinator", "X-Demo-Facility": "NETWORK"},
-    ).status_code == 200
-    assert client.post(
-        f"/proposals/{pid}/cancel",
-        json={"note": "Test cancel"},
-        headers={"X-Demo-Role": "central_coordinator", "X-Demo-Facility": "NETWORK"},
-    ).status_code == 200
+    assert (
+        client.post(
+            f"/proposals/{pid}/approve",
+            json={},
+            headers={"X-Demo-Role": "central_coordinator", "X-Demo-Facility": "NETWORK"},
+        ).status_code
+        == 200
+    )
+    assert (
+        client.post(
+            f"/proposals/{pid}/cancel",
+            json={"note": "Test cancel"},
+            headers={"X-Demo-Role": "central_coordinator", "X-Demo-Facility": "NETWORK"},
+        ).status_code
+        == 200
+    )
 
     db = TestingSessionLocal()
     b17 = db.query(Batch).filter(Batch.batch_code == "B-17").first()
@@ -364,5 +385,3 @@ def test_cancel_releases_reservation_csv_http_and_backtest():
     assert r_bt.status_code == 200
     model_names = {m["model_name"] for m in r_bt.json()["models"]}
     assert model_names == {"trailing_average_14d", "weekday_baseline", "pooled_gbm"}
-
-
