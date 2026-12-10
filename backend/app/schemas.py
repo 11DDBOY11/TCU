@@ -14,23 +14,23 @@ class SimulationRunRequest(BaseModel):
 
 
 class ApproveProposalRequest(BaseModel):
-    revised_qty: Optional[int] = Field(default=None, ge=1)
-    idempotency_key: Optional[str] = None
-    note: Optional[str] = None
+    revised_qty: Optional[int] = Field(default=None, ge=1, le=100000)
+    idempotency_key: Optional[str] = Field(default=None, max_length=128)
+    note: Optional[str] = Field(default=None, max_length=500)
 
 
 class RejectProposalRequest(BaseModel):
-    reason: str = Field(..., min_length=3)
+    reason: str = Field(..., min_length=3, max_length=500)
 
 
 class LifecycleActionRequest(BaseModel):
-    idempotency_key: Optional[str] = None
-    note: Optional[str] = None
+    idempotency_key: Optional[str] = Field(default=None, max_length=128)
+    note: Optional[str] = Field(default=None, max_length=500)
 
 
 class UpdateCriticalityRequest(BaseModel):
     criticality: str = Field(..., pattern="^(critical|essential|standard)$")
-    reason: Optional[str] = None
+    reason: Optional[str] = Field(default=None, max_length=500)
 
 
 class CSVImportResponse(BaseModel):

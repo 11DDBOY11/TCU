@@ -1,3 +1,12 @@
+import {
+  AuditEventItem,
+  BacktestResponse,
+  CSVImportResult,
+  NetworkOverview,
+  PolicyReplayResponse,
+  Proposal,
+} from './types';
+
 export interface RoleContext {
   role: 'central_coordinator' | 'pharmacist' | 'procurement_manager' | 'doctor' | 'viewer';
   facility: 'NETWORK' | 'FAC-A' | 'FAC-B' | 'FAC-C';
@@ -27,22 +36,25 @@ async function request<T>(
   if (!ct.includes('application/json')) {
     throw new Error('Backend server is starting up or unreachable — please refresh in a few seconds.');
   }
-  return res.json();
+  return res.json() as Promise<T>;
 }
 
 export const api = {
-  getOverview: (ctx: RoleContext) => request<any>('/network/overview', ctx),
+  getOverview: (ctx: RoleContext) => request<NetworkOverview>('/network/overview', ctx),
   getAlerts: (ctx: RoleContext, scenario?: string) =>
-    request<any>(`/alerts${scenario ? `?scenario=${scenario}` : ''}`, ctx),
+    request<{ is_simulated: boolean; count: number; alerts: Proposal[] }>(
+      `/alerts${scenario ? `?scenario=${scenario}` : ''}`,
+      ctx
+    ),
   runSimulation: (ctx: RoleContext, scenario: string, horizon_days = 14) =>
-    request<any>('/simulation/runs', ctx, {
+    request<{ snapshot_id: string; proposals_generated: number }>('/simulation/runs', ctx, {
       method: 'POST',
       body: JSON.stringify({ scenario, horizon_days }),
     }),
   resetDemo: (ctx: RoleContext, scenario: string) =>
-    request<any>(`/demo/reset?scenario=${scenario}`, ctx, { method: 'POST' }),
+    request<{ reset: boolean }>(`/demo/reset?scenario=${scenario}`, ctx, { method: 'POST' }),
   approveProposal: (ctx: RoleContext, id: number, revised_qty?: number, note?: string) =>
-    request<any>(`/proposals/${id}/approve`, ctx, {
+    request<Proposal>(`/proposals/${id}/approve`, ctx, {
       method: 'POST',
       body: JSON.stringify({
         revised_qty: revised_qty ?? null,
@@ -51,39 +63,44 @@ export const api = {
       }),
     }),
   rejectProposal: (ctx: RoleContext, id: number, reason: string) =>
-    request<any>(`/proposals/${id}/reject`, ctx, {
+    request<Proposal>(`/proposals/${id}/reject`, ctx, {
       method: 'POST',
       body: JSON.stringify({ reason }),
     }),
   dispatchProposal: (ctx: RoleContext, id: number) =>
-    request<any>(`/proposals/${id}/dispatch`, ctx, {
+    request<Proposal>(`/proposals/${id}/dispatch`, ctx, {
       method: 'POST',
       body: JSON.stringify({}),
     }),
   receiveProposal: (ctx: RoleContext, id: number) =>
-    request<any>(`/proposals/${id}/receive`, ctx, {
+    request<Proposal>(`/proposals/${id}/receive`, ctx, {
       method: 'POST',
       body: JSON.stringify({}),
     }),
   cancelProposal: (ctx: RoleContext, id: number, note?: string) =>
-    request<any>(`/proposals/${id}/cancel`, ctx, {
+    request<Proposal>(`/proposals/${id}/cancel`, ctx, {
       method: 'POST',
       body: JSON.stringify({ note }),
     }),
   getPolicyReplay: (ctx: RoleContext, stressMultiplier = 1.0, supplierDelay = 0) =>
-    request<any>(
+    request<PolicyReplayResponse>(
       `/evaluation/replay?stress_demand_multiplier=${stressMultiplier}&supplier_delay_days=${supplierDelay}`,
       ctx
     ),
   getBacktest: (ctx: RoleContext, horizon = 7) =>
-    request<any>(`/evaluation/backtest?horizon_days=${horizon}`, ctx),
-  getAudit: (ctx: RoleContext) => request<any>('/audit', ctx),
+    request<BacktestResponse>(`/evaluation/backtest?horizon_days=${horizon}`, ctx),
+  getAudit: (ctx: RoleContext) =>
+    request<{ is_simulated: boolean; events: AuditEventItem[] }>('/audit', ctx),
   updateCriticality: (ctx: RoleContext, medicineId: number, criticality: string, reason?: string) =>
-    request<any>(`/medicines/${medicineId}/criticality`, ctx, {
-      method: 'PATCH',
-      body: JSON.stringify({ criticality, reason }),
-    }),
-  uploadCsv: async (ctx: RoleContext, templateType: string, file: File) => {
+    request<{ id: number; sku_code: string; criticality: string }>(
+      `/medicines/${medicineId}/criticality`,
+      ctx,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ criticality, reason }),
+      }
+    ),
+  uploadCsv: async (ctx: RoleContext, templateType: string, file: File): Promise<CSVImportResult> => {
     const form = new FormData();
     form.append('template_type', templateType);
     form.append('file', file);
@@ -99,6 +116,6 @@ export const api = {
       const err = await res.json().catch(() => ({ detail: res.statusText }));
       throw new Error(err.detail || `HTTP ${res.status}`);
     }
-    return res.json();
+    return res.json() as Promise<CSVImportResult>;
   },
 };

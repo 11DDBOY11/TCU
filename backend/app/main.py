@@ -25,6 +25,7 @@ from .schemas import (
 )
 from .seed import seed_database
 from .services.csv_importer import import_csv_data
+from .services.serializers import build_network_overview_payload, serialize_audit_event, serialize_proposal
 from .services.workflow_service import (
     _load_consumption_df,
     approve_proposal,
@@ -92,11 +93,19 @@ app.add_middleware(
 
 @app.middleware("http")
 async def add_security_headers(request: Request, call_next):
+    """Attach strict HTTP security headers to every response."""
     response = await call_next(request)
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
     response.headers["Permissions-Policy"] = "geolocation=(), microphone=(), camera=()"
+    response.headers["Cross-Origin-Opener-Policy"] = "same-origin"
+    response.headers["Content-Security-Policy"] = (
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'"
+    )
+    if request.url.scheme == "https":
+        response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
     response.headers["Cache-Control"] = "no-store"
     return response
 
@@ -128,117 +137,21 @@ def _require_simulation_role(actor: dict):
         )
 
 
-def _serialize_proposal(prop: TransferProposal) -> dict:
-    return {
-        "id": prop.id,
-        "proposal_code": prop.proposal_code,
-        "scenario_name": prop.scenario_name,
-        "snapshot_id": prop.snapshot_id,
-        "rule_version": prop.rule_version,
-        "forecast_version": prop.forecast_version,
-        "medicine_id": prop.medicine_id,
-        "medicine_sku": prop.medicine.sku_code if prop.medicine else None,
-        "medicine_name": prop.medicine.display_name if prop.medicine else None,
-        "criticality": prop.criticality,
-        "from_facility_code": prop.from_facility.code if prop.from_facility else None,
-        "from_facility_name": prop.from_facility.name if prop.from_facility else None,
-        "to_facility_code": prop.to_facility.code if prop.to_facility else None,
-        "to_facility_name": prop.to_facility.name if prop.to_facility else None,
-        "batch_code": prop.batch.batch_code if prop.batch else None,
-        "batch_expiry_day": prop.batch.expiry_day if prop.batch else None,
-        "proposed_qty": prop.proposed_qty,
-        "pack_size": prop.pack_size,
-        "eta_day": prop.eta_day,
-        "status": prop.status,
-        "action_type": prop.action_type,
-        "first_shortage_day": prop.first_shortage_day,
-        "uncovered_gap_units": prop.uncovered_gap_units,
-        "donor_reserve_units": prop.donor_reserve_units,
-        "donor_min_projected_units": prop.donor_min_projected_units,
-        "expiry_saved_units": prop.expiry_saved_units,
-        "procurement_qty": prop.procurement_qty,
-        "confidence": prop.confidence,
-        "reason_codes": json.loads(prop.reason_codes_json or "[]"),
-        "explanation_text": prop.explanation_text,
-        "rejected_alternatives": json.loads(prop.rejected_alternatives_json or "[]"),
-        "what_would_change": prop.what_would_change,
-        "timeline_before": json.loads(prop.timeline_before_json or "[]"),
-        "timeline_after": json.loads(prop.timeline_after_json or "[]"),
-        "approved_by": prop.approved_by,
-        "rejection_reason": prop.rejection_reason,
-        "created_at": (f"{prop.created_at.isoformat()}Z" if prop.created_at and not prop.created_at.tzinfo else (prop.created_at.isoformat() if prop.created_at else None)),
-        "updated_at": (f"{prop.updated_at.isoformat()}Z" if prop.updated_at and not prop.updated_at.tzinfo else (prop.updated_at.isoformat() if prop.updated_at else None)),
-        "is_simulated": True,
-    }
-
-
 @app.get("/health")
 def health():
+    """Health check endpoint."""
     return {"status": "ok", "simulated": True}
 
 
 @app.get("/network/overview")
 def network_overview(db: Session = Depends(get_db)):
+    """Return full network inventory snapshot, routes, and expiring batches."""
     facilities = db.query(Facility).order_by(Facility.code).all()
     medicines = db.query(Medicine).order_by(Medicine.sku_code).all()
     batches = db.query(Batch).all()
     pos = db.query(PurchaseOrder).filter(PurchaseOrder.status == "confirmed").all()
     routes = db.query(Route).options(joinedload(Route.from_facility), joinedload(Route.to_facility)).all()
-
-    stock_matrix = []
-    for med in medicines:
-        row = {
-            "medicine_id": med.id,
-            "sku_code": med.sku_code,
-            "display_name": med.display_name,
-            "criticality": med.criticality,
-            "storage_type": med.storage_type,
-            "pack_size": med.pack_size,
-            "min_shelf_life_days": med.min_shelf_life_days,
-            "facilities": {},
-        }
-        for fac in facilities:
-            f_batches = [b for b in batches if b.facility_id == fac.id and b.medicine_id == med.id]
-            on_hand = sum(b.quantity_on_hand for b in f_batches if b.status == "active")
-            reserved = sum(b.quantity_reserved for b in f_batches if b.status == "active")
-            expiring_soon = sum(b.quantity_on_hand - b.quantity_reserved for b in f_batches if b.status == "active" and b.expiry_day <= 14)
-            f_pos = [p for p in pos if p.facility_id == fac.id and p.medicine_id == med.id]
-            row["facilities"][fac.code] = {
-                "on_hand": on_hand,
-                "reserved": reserved,
-                "available": max(0, on_hand - reserved),
-                "expiring_within_14d": expiring_soon,
-                "inbound_pos": [{"po_number": p.po_number, "quantity": p.quantity, "arrival_day": p.expected_arrival_day} for p in f_pos],
-            }
-        stock_matrix.append(row)
-
-    latest_snap = max((f.last_snapshot_at for f in facilities), default=datetime.utcnow())
-    snap_iso = latest_snap.isoformat() if latest_snap.tzinfo else f"{latest_snap.isoformat()}Z"
-    return {
-        "is_simulated": True,
-        "snapshot_timestamp": snap_iso,
-        "facilities": [
-            {
-                "id": f.id,
-                "code": f.code,
-                "name": f.name,
-                "facility_type": f.facility_type,
-                "reserve_units_default": f.reserve_units_default,
-            }
-            for f in facilities
-        ],
-        "routes": [
-            {
-                "from": r.from_facility.code,
-                "to": r.to_facility.code,
-                "transit_days": r.transit_days,
-                "transfer_cost_per_pack": r.transfer_cost_per_pack,
-                "is_active": r.is_active,
-            }
-            for r in routes
-        ],
-        "stock_matrix": stock_matrix,
-    }
+    return build_network_overview_payload(facilities, medicines, batches, pos, routes)
 
 
 @app.post("/imports", response_model=CSVImportResponse)
@@ -340,7 +253,7 @@ def reset_demo(
 @app.get("/alerts")
 def list_alerts(
     scenario: Optional[str] = Query(default=None, pattern="^(worked_ending_1|worked_ending_2|network_forecast)$"),
-    facility_code: Optional[str] = Query(default=None),
+    facility_code: Optional[str] = Query(default=None, pattern="^[A-Z0-9-]+$"),
     db: Session = Depends(get_db),
     actor: dict = Depends(get_actor),
 ):
@@ -388,7 +301,7 @@ def list_alerts(
     return {
         "is_simulated": True,
         "count": len(proposals),
-        "alerts": [_serialize_proposal(p) for p in proposals],
+        "alerts": [serialize_proposal(p) for p in proposals],
     }
 
 
@@ -397,7 +310,7 @@ def get_proposal(proposal_id: int, db: Session = Depends(get_db)):
     prop = db.query(TransferProposal).filter(TransferProposal.id == proposal_id).first()
     if not prop:
         raise HTTPException(status_code=404, detail="Proposal not found")
-    return _serialize_proposal(prop)
+    return serialize_proposal(prop)
 
 
 @app.post("/proposals/{proposal_id}/approve")
@@ -426,7 +339,7 @@ def api_approve_proposal(
         idempotency_key=req.idempotency_key,
         note=req.note,
     )
-    return _serialize_proposal(updated)
+    return serialize_proposal(updated)
 
 
 @app.post("/proposals/{proposal_id}/reject")
@@ -445,7 +358,7 @@ def api_reject_proposal(
         actor_facility=actor["facility"],
         reason=req.reason,
     )
-    return _serialize_proposal(updated)
+    return serialize_proposal(updated)
 
 
 @app.post("/proposals/{proposal_id}/dispatch")
@@ -469,7 +382,7 @@ def api_dispatch_proposal(
         actor_facility=actor["facility"],
         idempotency_key=req.idempotency_key,
     )
-    return _serialize_proposal(updated)
+    return serialize_proposal(updated)
 
 
 @app.post("/proposals/{proposal_id}/receive")
@@ -493,7 +406,7 @@ def api_receive_proposal(
         actor_facility=actor["facility"],
         idempotency_key=req.idempotency_key,
     )
-    return _serialize_proposal(updated)
+    return serialize_proposal(updated)
 
 
 @app.post("/proposals/{proposal_id}/cancel")
@@ -512,7 +425,7 @@ def api_cancel_proposal(
         actor_facility=actor["facility"],
         reason=req.note or "Cancelled by authorized staff",
     )
-    return _serialize_proposal(updated)
+    return serialize_proposal(updated)
 
 
 @app.get("/evaluation/replay")
@@ -620,24 +533,11 @@ def get_forecast_backtest(
 
 
 @app.get("/audit")
-def list_audit_events(limit: int = Query(default=50, le=200), db: Session = Depends(get_db)):
+def list_audit_events(limit: int = Query(default=50, ge=1, le=200), db: Session = Depends(get_db)):
     events = db.query(AuditEvent).order_by(AuditEvent.id.desc()).limit(limit).all()
     return {
         "is_simulated": True,
-        "events": [
-            {
-                "id": e.id,
-                "entity_type": e.entity_type,
-                "entity_id": e.entity_id,
-                "action": e.action,
-                "actor_role": e.actor_role,
-                "actor_facility": e.actor_facility,
-                "reason": e.reason,
-                "details": json.loads(e.details_json) if e.details_json else None,
-                "created_at": (f"{e.created_at.isoformat()}Z" if e.created_at and not e.created_at.tzinfo else (e.created_at.isoformat() if e.created_at else None)),
-            }
-            for e in events
-        ],
+        "events": [serialize_audit_event(e) for e in events],
     }
 
 

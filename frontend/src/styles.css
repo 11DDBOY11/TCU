@@ -3,7 +3,7 @@
   --surface: #ffffff;
   --border: #dce4ee;
   --text: #132235;
-  --muted: #5a6b82;
+  --muted: #475569;
   --primary: #0f62fe;
   --primary-soft: #e8f0fe;
   --danger: #d92d20;
@@ -25,6 +25,24 @@ body {
   background: var(--bg);
   color: var(--text);
   line-height: 1.45;
+}
+
+.skip-link {
+  position: absolute;
+  left: -9999px;
+  top: 0;
+  background: var(--primary);
+  color: #fff;
+  padding: 8px 14px;
+  z-index: 1000;
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.skip-link:focus {
+  left: 12px;
+  top: 12px;
+  border-radius: 6px;
 }
 
 .sim-banner {
