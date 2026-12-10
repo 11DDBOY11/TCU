@@ -8,5 +8,6 @@ export default defineConfig({
   use: {
     baseURL,
     headless: true,
+    bypassCSP: true,
   },
 });
