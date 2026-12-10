@@ -264,7 +264,7 @@ export default function App() {
                 role="tab"
                 tabIndex={tab === t.id ? 0 : -1}
                 aria-selected={tab === t.id}
-                aria-controls={`panel-${t.id}`}
+                aria-controls={tab === t.id ? `panel-${t.id}` : undefined}
                 className={`tab-btn ${tab === t.id ? 'active' : ''}`}
                 onClick={() => setTab(t.id)}
                 onKeyDown={(e) => handleTabKeyDown(e, idx)}
