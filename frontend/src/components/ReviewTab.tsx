@@ -164,8 +164,8 @@ export function ReviewTab({
               disabled={busy}
               aria-label={
                 proposal.action_type === 'transfer'
-                  ? `Approve transfer of ${revisedQty || proposal.proposed_qty} units of ${proposal.medicine_name} from ${proposal.from_facility_code} to ${proposal.to_facility_code}`
-                  : `Approve procurement escalation for ${proposal.medicine_name}`
+                  ? `Approve & Reserve Stock: transfer of ${revisedQty || proposal.proposed_qty} units of ${proposal.medicine_name} from ${proposal.from_facility_code} to ${proposal.to_facility_code}`
+                  : `Approve & Reserve Stock: procurement escalation for ${proposal.medicine_name}`
               }
               onClick={() => onApprove(proposal.id, revisedQty ? Number(revisedQty) : undefined)}
             >
@@ -206,7 +206,7 @@ export function ReviewTab({
               type="button"
               className="btn btn-primary"
               disabled={busy}
-              aria-label={`Dispatch ${proposal.proposed_qty} units of ${proposal.medicine_name} from ${proposal.from_facility_code}`}
+              aria-label={`Simulated Dispatch (In Transit): ${proposal.proposed_qty} units of ${proposal.medicine_name} from ${proposal.from_facility_code}`}
               onClick={() => onDispatch(proposal.id)}
             >
               <Truck size={15} /> Simulated Dispatch (In Transit)
@@ -215,7 +215,7 @@ export function ReviewTab({
               type="button"
               className="btn"
               disabled={busy}
-              aria-label={`Cancel proposal ${proposal.proposal_code} and release reserve`}
+              aria-label={`Cancel & Release Reserve: proposal ${proposal.proposal_code}`}
               onClick={() => setConfirmMode('cancel')}
             >
               Cancel &amp; Release Reserve
@@ -229,7 +229,7 @@ export function ReviewTab({
               type="button"
               className="btn btn-ok"
               disabled={busy}
-              aria-label={`Confirm receipt of ${proposal.proposed_qty} units of ${proposal.medicine_name} at ${proposal.to_facility_code}`}
+              aria-label={`Confirm Simulated Receipt: ${proposal.proposed_qty} units of ${proposal.medicine_name} at ${proposal.to_facility_code}`}
               onClick={() => onReceive(proposal.id)}
             >
               <CheckCircle2 size={15} /> Confirm Simulated Receipt
