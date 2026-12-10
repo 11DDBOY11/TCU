@@ -88,12 +88,21 @@ jobs:
           E2E_BASE_URL: http://127.0.0.1:8000
         run: |
           cd backend
-          uvicorn app.main:asgi_app --host 127.0.0.1 --port 8000 &
+          uvicorn app.main:asgi_app --host 127.0.0.1 --port 8000 > /tmp/uvicorn.log 2>&1 &
           SERVER_PID=$!
-          for i in $(seq 1 30); do
-            if curl -sf http://127.0.0.1:8000/health > /dev/null; then break; fi
+          READY=0
+          for i in $(seq 1 60); do
+            if curl -sf http://127.0.0.1:8000/health > /dev/null; then
+              READY=1
+              break
+            fi
             sleep 2
           done
+          if [ "$READY" -ne 1 ]; then
+            cat /tmp/uvicorn.log
+            kill $SERVER_PID || true
+            exit 1
+          fi
           cd ../frontend
           npx playwright test
           STATUS=$?
