@@ -252,7 +252,7 @@ def evaluate_transfer_and_procurement(
                     facility_name=ac.facility_name,
                     batch_code=ac.batch_code,
                     reason_codes=["LOWER_RANKED_ALTERNATIVE"],
-                    reason_text=f"{ac.facility_code} was feasible but ranked below {cand.facility_code} (expiry saved: {alt['expiry_saved']}, ETA: day {alt['eta_day']}).",
+                    reason_text=f"Batch {ac.batch_code} at {ac.facility_code} was feasible but ranked below batch {cand.batch_code} at {cand.facility_code} (expiry saved: {alt['expiry_saved']}, ETA: day {alt['eta_day']}).",
                 )
             )
 

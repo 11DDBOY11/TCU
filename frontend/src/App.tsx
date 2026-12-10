@@ -160,18 +160,26 @@ export default function App() {
         </div>
 
         <div className="controls">
-          <label style={{ fontSize: 12, color: 'var(--muted)' }}>
+          <label htmlFor="demo-scenario-select" style={{ fontSize: 12, color: 'var(--muted)' }}>
             Demo Scenario:{' '}
-            <select value={scenario} onChange={(e) => handleScenarioSwitch(e.target.value)} disabled={busy}>
+            <select
+              id="demo-scenario-select"
+              name="demo_scenario"
+              value={scenario}
+              onChange={(e) => handleScenarioSwitch(e.target.value)}
+              disabled={busy}
+            >
               <option value="worked_ending_1">Ending 1: Safe Transfer (6u B→A)</option>
               <option value="worked_ending_2">Ending 2: Unsafe Transfer Refused</option>
               <option value="network_forecast">Network 180d Pooled Forecast</option>
             </select>
           </label>
 
-          <label style={{ fontSize: 12, color: 'var(--muted)' }}>
+          <label htmlFor="demo-role-select" style={{ fontSize: 12, color: 'var(--muted)' }}>
             Role:{' '}
             <select
+              id="demo-role-select"
+              name="demo_role"
               value={ctx.role}
               onChange={(e) => {
                 const role = e.target.value as RoleContext['role'];
@@ -874,7 +882,15 @@ export default function App() {
                 <tbody>
                   {audit.slice(0, 20).map((e: any) => (
                     <tr key={e.id}>
-                      <td style={{ fontSize: 12 }}>{new Date(e.created_at).toLocaleString()}</td>
+                      <td style={{ fontSize: 12 }}>
+                        {e.created_at
+                          ? new Date(e.created_at).toLocaleString('en-IN', {
+                              timeZone: 'Asia/Kolkata',
+                              dateStyle: 'medium',
+                              timeStyle: 'short',
+                            }) + ' IST'
+                          : '—'}
+                      </td>
                       <td><code>{e.action}</code></td>
                       <td>{e.entity_type} #{e.entity_id}</td>
                       <td>{e.actor_role} ({e.actor_facility})</td>

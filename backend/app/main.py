@@ -49,6 +49,17 @@ async def lifespan(_app: FastAPI):
         if res != "already_seeded" or db.query(TransferProposal).count() == 0:
             for sc in ("worked_ending_2", "network_forecast", "worked_ending_1"):
                 run_simulation_and_generate_proposals(db, scenario=sc)
+        # Pre-warm 7-day backtest cache so Evaluation tab loads instantly
+        row_count = db.query(DailyConsumption).count()
+        if row_count > 0 and (7, row_count) not in _BACKTEST_CACHE:
+            df = _load_consumption_df(db)
+            if not df.empty:
+                metrics = rolling_origin_backtest(df, horizon_days=7)
+                _BACKTEST_CACHE[(7, row_count)] = {
+                    "is_simulated": True,
+                    "horizon_days": 7,
+                    "models": [asdict(m) for m in metrics],
+                }
     finally:
         db.close()
     yield
@@ -155,8 +166,8 @@ def _serialize_proposal(prop: TransferProposal) -> dict:
         "timeline_after": json.loads(prop.timeline_after_json or "[]"),
         "approved_by": prop.approved_by,
         "rejection_reason": prop.rejection_reason,
-        "created_at": prop.created_at.isoformat() if prop.created_at else None,
-        "updated_at": prop.updated_at.isoformat() if prop.updated_at else None,
+        "created_at": (f"{prop.created_at.isoformat()}Z" if prop.created_at and not prop.created_at.tzinfo else (prop.created_at.isoformat() if prop.created_at else None)),
+        "updated_at": (f"{prop.updated_at.isoformat()}Z" if prop.updated_at and not prop.updated_at.tzinfo else (prop.updated_at.isoformat() if prop.updated_at else None)),
         "is_simulated": True,
     }
 
@@ -623,7 +634,7 @@ def list_audit_events(limit: int = Query(default=50, le=200), db: Session = Depe
                 "actor_facility": e.actor_facility,
                 "reason": e.reason,
                 "details": json.loads(e.details_json) if e.details_json else None,
-                "created_at": e.created_at.isoformat() if e.created_at else None,
+                "created_at": (f"{e.created_at.isoformat()}Z" if e.created_at and not e.created_at.tzinfo else (e.created_at.isoformat() if e.created_at else None)),
             }
             for e in events
         ],
