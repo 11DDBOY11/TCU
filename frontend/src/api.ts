@@ -13,18 +13,18 @@ export interface RoleContext {
 }
 
 const API_BASE = '/api';
+const tokenCache = new Map<string, string>();
 
-async function request<T>(
-  path: string,
-  ctx: RoleContext,
-  options: RequestInit = {}
-): Promise<T> {
+async function request<T>(path: string, ctx: RoleContext, options: RequestInit = {}): Promise<T> {
+  const token = tokenCache.get(`${ctx.role}:${ctx.facility}`);
+  const authHeader: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {};
   const res = await fetch(`${API_BASE}${path}`, {
     ...options,
     headers: {
       'Content-Type': 'application/json',
       'X-Demo-Role': ctx.role,
       'X-Demo-Facility': ctx.facility,
+      ...authHeader,
       ...(options.headers || {}),
     },
   });
@@ -34,17 +34,32 @@ async function request<T>(
   }
   const ct = res.headers.get('content-type') || '';
   if (!ct.includes('application/json')) {
-    throw new Error('Backend server is starting up or unreachable — please refresh in a few seconds.');
+    throw new Error(
+      'Backend server is starting up or unreachable — please refresh in a few seconds.',
+    );
   }
   return res.json() as Promise<T>;
 }
 
 export const api = {
+  ensureToken: async (ctx: RoleContext): Promise<void> => {
+    const key = `${ctx.role}:${ctx.facility}`;
+    if (tokenCache.has(key)) return;
+    const res = await fetch(`${API_BASE}/auth/demo-login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ role: ctx.role, facility: ctx.facility }),
+    });
+    if (res.ok) {
+      const data = (await res.json()) as { access_token?: string };
+      if (data.access_token) tokenCache.set(key, data.access_token);
+    }
+  },
   getOverview: (ctx: RoleContext) => request<NetworkOverview>('/network/overview', ctx),
   getAlerts: (ctx: RoleContext, scenario?: string) =>
     request<{ is_simulated: boolean; count: number; alerts: Proposal[] }>(
       `/alerts${scenario ? `?scenario=${scenario}` : ''}`,
-      ctx
+      ctx,
     ),
   runSimulation: (ctx: RoleContext, scenario: string, horizon_days = 14) =>
     request<{ snapshot_id: string; proposals_generated: number }>('/simulation/runs', ctx, {
@@ -85,7 +100,7 @@ export const api = {
   getPolicyReplay: (ctx: RoleContext, stressMultiplier = 1.0, supplierDelay = 0) =>
     request<PolicyReplayResponse>(
       `/evaluation/replay?stress_demand_multiplier=${stressMultiplier}&supplier_delay_days=${supplierDelay}`,
-      ctx
+      ctx,
     ),
   getBacktest: (ctx: RoleContext, horizon = 7) =>
     request<BacktestResponse>(`/evaluation/backtest?horizon_days=${horizon}`, ctx),
@@ -98,9 +113,13 @@ export const api = {
       {
         method: 'PATCH',
         body: JSON.stringify({ criticality, reason }),
-      }
+      },
     ),
-  uploadCsv: async (ctx: RoleContext, templateType: string, file: File): Promise<CSVImportResult> => {
+  uploadCsv: async (
+    ctx: RoleContext,
+    templateType: string,
+    file: File,
+  ): Promise<CSVImportResult> => {
     const form = new FormData();
     form.append('template_type', templateType);
     form.append('file', file);
