@@ -15,7 +15,7 @@ test.describe('TCU Pharmacy Ops E2E & Accessibility', () => {
 
     for (const tabName of tabs) {
       await page.getByRole('tab', { name: tabName }).click();
-      await page.waitForTimeout(300);
+      await expect(page.getByRole('tabpanel')).toBeVisible();
       const results = await new AxeBuilder({ page })
         .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'])
         .analyze();
