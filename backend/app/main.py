@@ -202,9 +202,10 @@ def network_overview(db: Session = Depends(get_db)):
         stock_matrix.append(row)
 
     latest_snap = max((f.last_snapshot_at for f in facilities), default=datetime.utcnow())
+    snap_iso = latest_snap.isoformat() if latest_snap.tzinfo else f"{latest_snap.isoformat()}Z"
     return {
         "is_simulated": True,
-        "snapshot_timestamp": latest_snap.isoformat(),
+        "snapshot_timestamp": snap_iso,
         "facilities": [
             {
                 "id": f.id,
@@ -361,6 +362,17 @@ def list_alerts(
             if (p.to_facility and p.to_facility.code == facility_code)
             or (p.from_facility and p.from_facility.code == facility_code)
         ]
+
+    # Prioritize actionable transfers & critical MED-X hero scenario at the top
+    crit_rank = {"critical": 0, "essential": 1, "standard": 2}
+    proposals.sort(
+        key=lambda p: (
+            0 if p.action_type == "transfer" else 1,
+            0 if (p.medicine and p.medicine.sku_code == "MED-X") else 1,
+            crit_rank.get(p.criticality, 3),
+            p.first_shortage_day or 999,
+        )
+    )
 
     return {
         "is_simulated": True,

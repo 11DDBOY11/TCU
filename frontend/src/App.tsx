@@ -140,7 +140,16 @@ export default function App() {
           </span>
         </div>
         <div>
-          Snapshot: <strong>{overview?.snapshot_timestamp ? new Date(overview.snapshot_timestamp).toLocaleString() : '—'}</strong>
+          Snapshot:{' '}
+          <strong>
+            {overview?.snapshot_timestamp
+              ? new Date(overview.snapshot_timestamp).toLocaleString('en-IN', {
+                  timeZone: 'Asia/Kolkata',
+                  dateStyle: 'medium',
+                  timeStyle: 'short',
+                }) + ' IST'
+              : '—'}
+          </strong>
         </div>
       </div>
 
