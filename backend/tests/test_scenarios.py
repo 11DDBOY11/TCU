@@ -1,6 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 
+from conftest import TestingSessionLocal
 from fastapi.testclient import TestClient
 
 from app.engines.rules import DonorCandidate, evaluate_transfer_and_procurement
@@ -9,7 +10,6 @@ from app.main import app
 from app.models import Batch, TransferProposal
 from app.services.csv_importer import import_csv_data
 from app.services.workflow_service import run_simulation_and_generate_proposals
-from conftest import TestingSessionLocal
 
 
 def test_medicine_x_baseline_shortage_day_4_and_5_unit_gap():

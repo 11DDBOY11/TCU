@@ -1,16 +1,12 @@
 import { defineConfig } from '@playwright/test';
 
+const baseURL = process.env.E2E_BASE_URL || 'http://127.0.0.1:8000';
+
 export default defineConfig({
   testDir: './e2e',
   timeout: 45_000,
   use: {
-    baseURL: 'http://127.0.0.1:4173',
+    baseURL,
     headless: true,
-  },
-  webServer: {
-    command: 'npm run preview -- --host 127.0.0.1 --port 4173',
-    port: 4173,
-    reuseExistingServer: true,
-    timeout: 30_000,
   },
 });

@@ -1,10 +1,10 @@
 import json
 from dataclasses import asdict
 from datetime import UTC, date, datetime, timedelta
-from typing import Any
+from typing import Any, cast
 
 import pandas as pd
-from sqlalchemy import update
+from sqlalchemy import CursorResult, update
 from sqlalchemy.orm import Session
 
 from ..config import get_settings
@@ -374,7 +374,7 @@ def approve_proposal(
         )
         .values(quantity_reserved=Batch.quantity_reserved + qty)
     )
-    res = db.execute(stmt)
+    res = cast(CursorResult[Any], db.execute(stmt))
     if res.rowcount != 1:
         db.rollback()
         raise ReservationConflict(

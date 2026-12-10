@@ -1,5 +1,6 @@
 from datetime import UTC, datetime, timedelta
 
+from conftest import TestingSessionLocal, test_engine
 from fastapi.testclient import TestClient
 from hypothesis import given, settings
 from hypothesis import strategies as st
@@ -11,7 +12,6 @@ from app.logging_config import JsonFormatter
 from app.main import app
 from app.security import InMemoryRateLimiter, create_demo_token, decode_demo_token
 from app.services.csv_importer import import_csv_data, sanitize_csv_cell
-from conftest import TestingSessionLocal, test_engine
 
 
 @given(
